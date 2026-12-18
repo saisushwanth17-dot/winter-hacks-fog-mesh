@@ -6,41 +6,40 @@
 ---
 
 ## 1. Backend Integration Readiness
-- [ ] Member 2 merges `feat/consensus-engine` (with fixes) into `dev`, and `feat/infra-aws` fast-forwards cleanly.
-- [ ] Member 2 confirms `CodeUri` packaging (`shared` Lambda Layer with `../backend/consensus/` OR `../backend/` import fix) so `from shared...` and `from decay...` resolve in Python 3.11 Lambda.
-- [ ] Member 2 implements atomic `stateVersion` + `resetGeneration` conditional writes in `telemetry_handler` before `start_execution`.
-- [ ] Member 2 restricts `reset_corridor_handler` to allowlisted simulation corridors (`CORRIDOR_NAMES`) and enforces authorization (preventing unauthenticated destructive resets).
-- [ ] `infra/template.yaml` updated with `TelemetryFunction`, `CorridorStateFunction`, `CorridorResetFunction`, `FogEscalationStateMachine`, `SEGMENT_TABLE_NAME`, `TELEMETRY_TABLE_NAME`, `STATE_MACHINE_ARN`, and `StateMachineArn` output.
+- [x] Member 2 `feat/consensus-engine` (`89defc4`) merged into `dev` (`dc83c22`) and synced to `feat/infra-aws` (`ff8a288`).
+- [x] `CodeUri: ../backend/` + `PYTHONPATH: /var/task:/var/task/consensus:/var/runtime` verified via `sam build` and Python 3.11 built-package import/smoke tests.
+- [x] `TelemetryFunction`, `CorridorStateFunction`, and `VoiceAlertFunction` wired in `infra/template.yaml` with `TELEMETRY_TABLE_NAME`, `SEGMENT_TABLE_NAME`, and `MOCK_POLLY`.
+- [ ] Member 2 implements atomic `stateVersion` + `resetGeneration` conditional writes in `telemetry_handler` (unblocks `FogEscalationStateMachine` + `StateMachineArn`).
+- [ ] Member 2 restricts `reset_corridor_handler` to allowlisted simulation corridors (`CORRIDOR_NAMES`) and enforces authorization (unblocks `CorridorResetFunction`).
+- [ ] Member 2 removes raw `str(exc)` from HTTP 500 error responses.
 
-## 2. Full Build & Offline Validation
-- [x] `sam validate --template-file infra/template.yaml --region ap-south-1` passes (currently partial voice + core stack).
+## 2. Build & Offline Validation
+- [x] `sam validate --template-file infra/template.yaml --region ap-south-1` passes.
 - [x] `sam validate --lint --template-file infra/template.yaml --region ap-south-1` passes.
 - [x] `backend/voice/tests/test_voice.py` passes (`31/31` in Python 3.11 `.venv`).
-- [ ] Member 2 `backend/consensus/tests/` passes in Python 3.11 `.venv`.
-- [ ] Full 4-Lambda `sam build --template-file infra/template.yaml` produces `TelemetryFunction/`, `CorridorStateFunction/`, `CorridorResetFunction/`, `VoiceAlertFunction/`, and `template.yaml` without Docker.
+- [x] `backend/consensus/tests/test_consensus.py` passes (`7/7` in Python 3.11 `.venv`).
+- [x] `infra/tests/test_infra_offline.py` passes (`8/8` in Python 3.11 `.venv`).
+- [x] Partial 3-of-4 `sam build` (`TelemetryFunction`, `CorridorStateFunction`, `VoiceAlertFunction`) passes without Docker.
+- [ ] Full 4-Lambda + Step Functions `sam build` after Member 2 resolves remaining blockers.
 
-## 3. Shared AWS Account & Security Prerequisites
+## 3. Shared AWS Account & Security Prerequisites (Authorized Deployment Team)
 - [ ] Authorized team account administrator confirms the **single shared `ap-south-1` AWS account** (where `$100` Winter Hacks credits apply).
 - [ ] Root account protected with MFA and **not** used for CLI deployment.
-- [ ] Scoped deployment identity created (temporary STS role credentials preferred where supported; standard least-privilege IAM user if STS unavailable — IAM Identity Center is not required).
+- [ ] Scoped deployment identity configured (temporary STS role credentials preferred where supported; standard least-privilege IAM user if STS unavailable).
 - [ ] **$5 AWS Budget alarm** created on the shared account (notifies all team emails; note: budget alarms notify only and do not impose a hard spending cap).
-- [ ] Local `infra/samconfig.toml` created from [samconfig.example.toml](file:///D:/winter-hacks-fog-mesh/infra/samconfig.example.toml) (`Copy-Item infra/samconfig.example.toml infra/samconfig.toml`), never committed.
+- [ ] Local `infra/samconfig.toml` created from [samconfig.example.toml](file:///D:/winter-hacks-fog-mesh/infra/samconfig.example.toml).
 
 ## 4. Stage 4 Live Deployment & Service Verification (`ap-south-1`)
-- [ ] `sam deploy --template-file infra/template.yaml --stack-name zerovis --region ap-south-1` succeeds cleanly and prints `ApiBaseUrl` and `StateMachineArn`.
+- [ ] `sam deploy` succeeds in `ap-south-1` and prints `ApiBaseUrl` (and `StateMachineArn` once wired).
 - [ ] AWS Step Functions service-side ASL validation (`aws stepfunctions validate-state-machine-definition`) passes on `infra/statemachine/fog_escalation.asl.json`.
-- [ ] Live `POST /telemetry` test: single parked car suppressed (`CLEAR`), 3-car convoy escalates (`PATCHY_FOG -> PILEUP_RISK`) and starts `FogEscalationStateMachine`.
-- [ ] Live Step Functions Console shows green execution graph (`EvaluateSeverity -> TransitionToPileupRisk -> UpdateCorridorState -> LogEscalationMetric -> Done`).
-- [ ] Live `GET /corridor/{corridorId}/state` returns updated DynamoDB items (`FogTelemetryEvents` with `expiresAt` TTL + `CorridorSegmentState`).
-- [ ] Live `POST /voice/alert` (`MOCK_POLLY=false`) synthesizes real Hindi (`hi-IN`) & English (`en-IN`) Base64 MP3 via Amazon Polly (`Kajal`/`Aditi`).
-- [ ] Live `POST /corridor/{corridorId}/reset` rejects unauthorized requests and cleanly resets authorized simulation data.
-- [ ] CloudWatch Logs show structured JSON traces with latency & consensus scores (no leaked secrets/audio blobs), and `ZeroVis/Corridor` metrics appear.
+- [ ] Live `POST /telemetry`, `GET /corridor/{corridorId}/state`, and `POST /voice/alert` (`MOCK_POLLY=false`) pass using synthetic data.
+- [ ] Live Step Functions green execution graph, DynamoDB items, and CloudWatch JSON traces verified in AWS Console.
 
 ## 5. Frontend Amplify & End-to-End Verification
 - [ ] Member 4 pushes `frontend/` React + Vite implementation and confirms build directory/command & deployment branch (`main` or `dev`).
 - [ ] AWS Amplify app `zerovis` connected to `frontend/` in `ap-south-1` with `VITE_API_BASE_URL=<ApiBaseUrl>`.
-- [ ] `AmplifyOrigin` parameter updated in `infra/template.yaml` and redeployed so API Gateway HTTP API CORS allows the exact Amplify HTTPS URL + `http://localhost:5173`.
+- [ ] `AmplifyOrigin` parameter updated in `infra/template.yaml` and redeployed so API Gateway CORS allows the Amplify origin + `http://localhost:5173`.
 - [ ] Full end-to-end demo flow passes 5 consecutive runs on the public Amplify URL with zero browser console/CORS errors.
 
-## 6. Post-Hackathon Cleanup (After Judging)
-- [ ] Delete/teardown temporary test stacks if applicable (`sam delete --stack-name zerovis --region ap-south-1`) once judging window concludes so idle charges stay zero.
+## 6. Post-Hackathon Cleanup
+- [ ] Run `sam delete --stack-name zerovis --region ap-south-1` after judging concludes if cleanup is desired.

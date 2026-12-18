@@ -146,7 +146,7 @@ def test_dynamodb_schemas_and_ttl() -> None:
     assert "TableName" not in s_props
 
 
-def test_http_api_cors_throttling_and_safe_route_exposure() -> None:
+def test_http_api_cors_throttling_and_routes() -> None:
     tpl = _load_template()
     resources = tpl["Resources"]
     api = resources["ZeroVisHttpApi"]
@@ -166,13 +166,86 @@ def test_http_api_cors_throttling_and_safe_route_exposure() -> None:
     assert "http://localhost:5173" in flattened
     assert "AmplifyOrigin" in flattened
 
-    # Ensure no explicit OPTIONS routes or unauthenticated destructive reset routes are exposed
-    for res_name, res_body in resources.items():
+    observed_routes: set[tuple[str, str]] = set()
+    for res_body in resources.values():
         if res_body.get("Type") == "AWS::Serverless::Function":
             for ev in res_body.get("Properties", {}).get("Events", {}).values():
                 ev_props = ev.get("Properties", {})
-                assert ev_props.get("Method", "").upper() != "OPTIONS"
-                assert "/reset" not in ev_props.get("Path", "")
+                method = ev_props.get("Method", "").upper()
+                path = ev_props.get("Path", "")
+                assert method != "OPTIONS"
+                assert "/reset" not in path
+                observed_routes.add((method, path))
+
+    assert observed_routes == {
+        ("POST", "/telemetry"),
+        ("GET", "/corridor/{corridorId}/state"),
+        ("POST", "/voice/alert"),
+    }
+
+
+def test_consensus_and_state_lambdas_packaging_env_iam_and_logs() -> None:
+    tpl = _load_template()
+    resources = tpl["Resources"]
+
+    # TelemetryFunction
+    tel = resources["TelemetryFunction"]
+    assert tel["Type"] == "AWS::Serverless::Function"
+    t_props = tel["Properties"]
+    assert t_props["CodeUri"] == "../backend/"
+    assert t_props["Handler"] == "consensus.handler.telemetry_handler"
+    assert t_props["Runtime"] == "python3.11"
+    t_env = t_props["Environment"]["Variables"]
+    assert isinstance(t_env["TELEMETRY_TABLE_NAME"], _CfnTag)
+    assert t_env["TELEMETRY_TABLE_NAME"].value == "FogTelemetryEventsTable"
+    assert isinstance(t_env["SEGMENT_TABLE_NAME"], _CfnTag)
+    assert t_env["SEGMENT_TABLE_NAME"].value == "CorridorSegmentStateTable"
+    assert "/var/task/consensus" in t_env["PYTHONPATH"]
+    assert "/var/runtime" in t_env["PYTHONPATH"]
+    assert "STATE_MACHINE_ARN" not in t_env
+    assert not (RESERVED_LAMBDA_ENV_VARS & set(t_env.keys()))
+
+    # Verify handler entrypoint exists inside CodeUri
+    backend_dir = (INFRA_DIR / t_props["CodeUri"]).resolve()
+    handler_mod = backend_dir / "consensus" / "handler.py"
+    assert handler_mod.is_file()
+    handler_src = handler_mod.read_text(encoding="utf-8")
+    assert "def telemetry_handler(" in handler_src
+    assert "def get_state_handler(" in handler_src
+    assert (backend_dir / "shared" / "constants.py").is_file()
+    assert (backend_dir / "shared" / "models.py").is_file()
+
+    # Telemetry IAM scoped strictly to the two tables (no StartExecution or wildcard *)
+    t_stmts = t_props["Policies"][0]["Statement"]
+    t_actions = {act for s in t_stmts for act in s["Action"]}
+    assert t_actions == {"dynamodb:PutItem", "dynamodb:Query", "dynamodb:GetItem"}
+    for s in t_stmts:
+        assert s["Effect"] == "Allow"
+        assert isinstance(s["Resource"], _CfnTag) and s["Resource"].tag == "GetAtt"
+
+    # CorridorStateFunction
+    st = resources["CorridorStateFunction"]
+    assert st["Type"] == "AWS::Serverless::Function"
+    s_props = st["Properties"]
+    assert s_props["CodeUri"] == "../backend/"
+    assert s_props["Handler"] == "consensus.handler.get_state_handler"
+    assert s_props["Runtime"] == "python3.11"
+    s_env = s_props["Environment"]["Variables"]
+    assert s_env["SEGMENT_TABLE_NAME"].value == "CorridorSegmentStateTable"
+    assert "TELEMETRY_TABLE_NAME" not in s_env
+    assert not (RESERVED_LAMBDA_ENV_VARS & set(s_env.keys()))
+    s_stmts = s_props["Policies"][0]["Statement"]
+    assert len(s_stmts) == 1
+    assert s_stmts[0]["Action"] == ["dynamodb:Query"]
+    assert s_stmts[0]["Resource"].value == "CorridorSegmentStateTable.Arn"
+
+    # Log group name consistency
+    assert resources["TelemetryLogGroup"]["Properties"]["LogGroupName"].value == "/aws/lambda/${AWS::StackName}-telemetry"
+    assert t_props["FunctionName"].value == "${AWS::StackName}-telemetry"
+    assert "TelemetryLogGroup" in tel.get("DependsOn", [])
+    assert resources["CorridorStateLogGroup"]["Properties"]["LogGroupName"].value == "/aws/lambda/${AWS::StackName}-corridor-state"
+    assert s_props["FunctionName"].value == "${AWS::StackName}-corridor-state"
+    assert "CorridorStateLogGroup" in st.get("DependsOn", [])
 
 
 def test_voice_lambda_packaging_handler_iam_and_log_consistency() -> None:
@@ -187,7 +260,6 @@ def test_voice_lambda_packaging_handler_iam_and_log_consistency() -> None:
     assert props["Timeout"] == 10
     assert props["MemorySize"] == 256
 
-    # Verify CodeUri directory and handler entrypoint exist locally
     code_dir = (INFRA_DIR / props["CodeUri"]).resolve()
     assert code_dir.is_dir()
     module_name, func_name = props["Handler"].split(".", 1)
@@ -203,13 +275,6 @@ def test_voice_lambda_packaging_handler_iam_and_log_consistency() -> None:
     assert "MOCK_POLLY" in env_vars
     assert not (RESERVED_LAMBDA_ENV_VARS & set(env_vars.keys()))
 
-    events = props["Events"]
-    assert len(events) == 1
-    route_props = events["VoiceAlertApi"]["Properties"]
-    assert route_props["Path"] == "/voice/alert"
-    assert route_props["Method"] == "POST"
-
-    # Least-privilege IAM check (no wildcards on Actions or AdministratorAccess)
     statements = props["Policies"][0]["Statement"]
     assert len(statements) == 1
     stmt = statements[0]
@@ -217,7 +282,6 @@ def test_voice_lambda_packaging_handler_iam_and_log_consistency() -> None:
     assert stmt["Action"] == ["polly:SynthesizeSpeech"]
     assert stmt["Resource"] == "*"
 
-    # Log group name consistency with Lambda FunctionName
     lg = resources["VoiceAlertLogGroup"]
     assert lg["Type"] == "AWS::Logs::LogGroup"
     assert lg["Properties"]["LogGroupName"].value == "/aws/lambda/${AWS::StackName}-voice-alert"
@@ -261,11 +325,21 @@ def test_no_circular_dependencies_and_valid_outputs() -> None:
         _dfs(res_name)
 
     outputs = tpl["Outputs"]
-    assert "ApiBaseUrl" in outputs
+    for req_out in (
+        "ApiBaseUrl",
+        "FogTelemetryEventsTableName",
+        "CorridorSegmentStateTableName",
+        "TelemetryFunctionName",
+        "CorridorStateFunctionName",
+        "VoiceAlertFunctionName",
+    ):
+        assert req_out in outputs
+
     for out_name, out_body in outputs.items():
         out_refs = _collect_refs(out_body) - params
         assert out_refs.issubset(set(resources.keys())), f"Output {out_name} references missing resource"
 
+    # Unsafe reset & state machine remain excluded until M2 fixes blockers
     assert "FogEscalationStateMachine" not in resources
     assert "StateMachineArn" not in outputs
     assert "CorridorResetFunction" not in resources
@@ -289,7 +363,6 @@ def test_asl_structure_transitions_and_error_handling() -> None:
 
     eval_state = states["EvaluateSeverity"]
     assert eval_state["Type"] == "Choice"
-    # First Choice rule must check IsPresent: false before type checks
     first_rule_text = json.dumps(eval_state["Choices"][0])
     assert '"IsPresent": false' in first_rule_text
     assert '"IsString"' not in first_rule_text

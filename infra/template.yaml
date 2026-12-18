@@ -2,9 +2,12 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
   ZeroVis (Winter Hacks 2026 - Team Impact Titans) serverless infrastructure in ap-south-1.
-  Implements confirmed DynamoDB tables, HTTP API Gateway edge, and Member 3 VoiceAlertFunction.
-  Member 2 consensus Lambdas and FogEscalationStateMachine wiring remain intentionally pending
-  until Member 2 source code and stateVersion/resetGeneration concurrency contracts are confirmed.
+  Integrates ZeroVisHttpApi, FogTelemetryEventsTable, CorridorSegmentStateTable,
+  TelemetryFunction (POST /telemetry), CorridorStateFunction (GET /corridor/{corridorId}/state),
+  and VoiceAlertFunction (POST /voice/alert).
+  CorridorResetFunction (POST /corridor/{corridorId}/reset) and FogEscalationStateMachine
+  remain intentionally excluded until Member 2 adds reset authorization, corridor allowlisting,
+  and atomic stateVersion / resetGeneration conditional-write concurrency protection.
 
 Parameters:
   AmplifyOrigin:
@@ -58,11 +61,12 @@ Globals:
 Resources:
   # ---------------------------------------------------------------------------
   # 1. API Edge: Amazon API Gateway HTTP API (v2) with managed CORS & throttling
-  #    Implemented routes: POST /voice/alert (Member 3 verified)
-  #    Pending routes (Member 2 unavailable):
+  #    Implemented routes:
   #      - POST /telemetry
   #      - GET  /corridor/{corridorId}/state
-  #      - POST /corridor/{corridorId}/reset (requires authorization decision)
+  #      - POST /voice/alert
+  #    Excluded route (security blocker):
+  #      - POST /corridor/{corridorId}/reset (lacks authorization & allowlisting)
   # ---------------------------------------------------------------------------
   ZeroVisHttpApi:
     Type: AWS::Serverless::HttpApi
@@ -155,9 +159,24 @@ Resources:
           Value: StateStore
 
   # ---------------------------------------------------------------------------
-  # 3. CloudWatch Log Group & Verified Member 3 Voice Lambda (Amazon Polly)
-  #    Note: AWS_REGION is intentionally omitted (Lambda provides it automatically).
+  # 3. CloudWatch Log Groups (14-day default retention, matched to function names)
   # ---------------------------------------------------------------------------
+  TelemetryLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-telemetry
+      RetentionInDays: !Ref LogRetentionDays
+
+  CorridorStateLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-corridor-state
+      RetentionInDays: !Ref LogRetentionDays
+
   VoiceAlertLogGroup:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: Delete
@@ -166,6 +185,87 @@ Resources:
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}-voice-alert
       RetentionInDays: !Ref LogRetentionDays
 
+  # ---------------------------------------------------------------------------
+  # 4. Member 2 Consensus & State Lambdas (Synced from dev @ dc83c22)
+  #    Note: PYTHONPATH includes /var/task/consensus so Member 2's flat fallback
+  #    imports (`from decay import ...` and `from shared...`) resolve cleanly
+  #    alongside Lambda's /var/runtime boto3 without modifying Member 2's code.
+  #    STATE_MACHINE_ARN is intentionally omitted until concurrency guards exist.
+  # ---------------------------------------------------------------------------
+  TelemetryFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: TelemetryLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-telemetry
+      Description: Ingests vehicle telemetry, computes GeoHash time-decay consensus, and writes DynamoDB state.
+      CodeUri: ../backend/
+      Handler: consensus.handler.telemetry_handler
+      Runtime: python3.11
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          TELEMETRY_TABLE_NAME: !Ref FogTelemetryEventsTable
+          SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
+          PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowTelemetryTableWriteAndQuery
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource: !GetAtt FogTelemetryEventsTable.Arn
+            - Sid: AllowSegmentStateReadAndWrite
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt CorridorSegmentStateTable.Arn
+      Events:
+        TelemetryApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /telemetry
+            Method: POST
+
+  CorridorStateFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: CorridorStateLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-corridor-state
+      Description: Queries CorridorSegmentState DynamoDB table for live UI corridor polling.
+      CodeUri: ../backend/
+      Handler: consensus.handler.get_state_handler
+      Runtime: python3.11
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
+          PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowSegmentStateReadOnlyQuery
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt CorridorSegmentStateTable.Arn
+      Events:
+        CorridorStateApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /corridor/{corridorId}/state
+            Method: GET
+
+  # ---------------------------------------------------------------------------
+  # 5. Member 3 Voice Lambda (Amazon Polly)
+  #    Note: AWS_REGION is intentionally omitted (Lambda provides it automatically).
+  # ---------------------------------------------------------------------------
   VoiceAlertFunction:
     Type: AWS::Serverless::Function
     DependsOn: VoiceAlertLogGroup
@@ -197,18 +297,13 @@ Resources:
             Method: POST
 
   # ---------------------------------------------------------------------------
-  # 4. Pending Member 2 & Step Functions Resources (NOT YET WIRED)
-  #    Inspected on unmerged origin/feat/consensus-engine (89defc4):
-  #      - TelemetryFunction (POST /telemetry) -> consensus.handler.telemetry_handler
-  #      - CorridorStateFunction (GET /corridor/{corridorId}/state) -> consensus.handler.get_state_handler
-  #      - CorridorResetFunction (POST /corridor/{corridorId}/reset) -> consensus.handler.reset_corridor_handler
-  #      - Expected env vars: TELEMETRY_TABLE_NAME, SEGMENT_TABLE_NAME, STATE_MACHINE_ARN
-  #    Excluded intentionally until:
-  #      1. feat/consensus-engine (89defc4) is merged into dev.
-  #      2. CodeUri/import path is aligned (backend/shared vs consensus flat fallback).
-  #      3. TelemetryFunction + FogEscalationStateMachine implement atomic
-  #         stateVersion / resetGeneration conditional concurrency protection.
-  #      4. CorridorResetFunction enforces corridor allowlisting and authorization.
+  # 6. Excluded Pending Security / Concurrency Resolution (NOT DEPLOYABLE YET)
+  #    - CorridorResetFunction (POST /corridor/{corridorId}/reset):
+  #        Blocked on missing authorization & corridor allowlisting in
+  #        backend/consensus/handler.py:reset_corridor_handler.
+  #    - FogEscalationStateMachine (infra/statemachine/fog_escalation.asl.json):
+  #        Blocked on missing stateVersion / resetGeneration conditional-write
+  #        protection in backend/consensus/handler.py:telemetry_handler.
   # ---------------------------------------------------------------------------
 
 Outputs:
@@ -221,7 +316,13 @@ Outputs:
   CorridorSegmentStateTableName:
     Description: Generated DynamoDB table name for corridor segment state snapshots.
     Value: !Ref CorridorSegmentStateTable
+  TelemetryFunctionName:
+    Description: Lambda function name for POST /telemetry.
+    Value: !Ref TelemetryFunction
+  CorridorStateFunctionName:
+    Description: Lambda function name for GET /corridor/{corridorId}/state.
+    Value: !Ref CorridorStateFunction
   VoiceAlertFunctionName:
     Description: Lambda function name for POST /voice/alert.
     Value: !Ref VoiceAlertFunction
-  # StateMachineArn: Pending Member 2 & stateVersion/resetGeneration contract approval before wiring FogEscalationStateMachine.
+  # StateMachineArn: Pending Member 2 stateVersion / resetGeneration concurrency contract before wiring FogEscalationStateMachine.
