@@ -1,0 +1,225 @@
+{
+  "Comment": "ZeroVis FogEscalationStateMachine (Standard) - Stage 2 ASL definition. Preserves locked states and input contract. Wiring into infra/template.yaml is pending Member 2 stateVersion/resetGeneration contract confirmation.",
+  "StartAt": "EvaluateSeverity",
+  "TimeoutSeconds": 30,
+  "States": {
+    "EvaluateSeverity": {
+      "Type": "Choice",
+      "Comment": "Validate locked input fields and route by newState without modifying locked input schema.",
+      "Choices": [
+        {
+          "Or": [
+            { "Variable": "$.corridorId", "IsPresent": false },
+            { "Variable": "$.geohash", "IsPresent": false },
+            { "Variable": "$.previousState", "IsPresent": false },
+            { "Variable": "$.newState", "IsPresent": false },
+            { "Variable": "$.consensusScore", "IsPresent": false },
+            { "Variable": "$.activeVehicles", "IsPresent": false },
+            { "Variable": "$.recommendedSpeedKmph", "IsPresent": false },
+            { "Variable": "$.timestampMs", "IsPresent": false }
+          ],
+          "Next": "InvalidEscalationInput"
+        },
+        {
+          "Or": [
+            { "Not": { "Variable": "$.corridorId", "IsString": true } },
+            { "Not": { "Variable": "$.geohash", "IsString": true } },
+            { "Not": { "Variable": "$.previousState", "IsString": true } },
+            { "Not": { "Variable": "$.newState", "IsString": true } },
+            { "Not": { "Variable": "$.consensusScore", "IsNumeric": true } },
+            { "Not": { "Variable": "$.activeVehicles", "IsNumeric": true } },
+            { "Not": { "Variable": "$.recommendedSpeedKmph", "IsNumeric": true } },
+            { "Not": { "Variable": "$.timestampMs", "IsNumeric": true } }
+          ],
+          "Next": "InvalidEscalationInput"
+        },
+        {
+          "Variable": "$.newState",
+          "StringEquals": "PATCHY_FOG",
+          "Next": "TransitionToPatchyFog"
+        },
+        {
+          "Variable": "$.newState",
+          "StringEquals": "PILEUP_RISK",
+          "Next": "TransitionToPileupRisk"
+        },
+        {
+          "Variable": "$.newState",
+          "StringEquals": "CLEAR",
+          "Next": "RecoverToClear"
+        }
+      ],
+      "Default": "InvalidEscalationInput"
+    },
+    "TransitionToPatchyFog": {
+      "Type": "Pass",
+      "Comment": "Classify transition to PATCHY_FOG while preserving locked input fields.",
+      "Parameters": {
+        "severityTier": "WARNING",
+        "transitionLabel": "ESCALATED_TO_PATCHY_FOG",
+        "alertPriority": "MEDIUM",
+        "executionArn.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.transitionMeta",
+      "Next": "UpdateCorridorState"
+    },
+    "TransitionToPileupRisk": {
+      "Type": "Pass",
+      "Comment": "Classify transition to PILEUP_RISK while preserving locked input fields.",
+      "Parameters": {
+        "severityTier": "CRITICAL",
+        "transitionLabel": "ESCALATED_TO_PILEUP_RISK",
+        "alertPriority": "HIGH",
+        "executionArn.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.transitionMeta",
+      "Next": "UpdateCorridorState"
+    },
+    "RecoverToClear": {
+      "Type": "Pass",
+      "Comment": "Classify recovery transition back to CLEAR while preserving locked input fields.",
+      "Parameters": {
+        "severityTier": "NORMAL",
+        "transitionLabel": "RECOVERED_TO_CLEAR",
+        "alertPriority": "LOW",
+        "executionArn.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.transitionMeta",
+      "Next": "UpdateCorridorState"
+    },
+    "UpdateCorridorState": {
+      "Type": "Task",
+      "Comment": "Direct DynamoDB conditional audit update. NOTE: Uses locked timestampMs; exact stateVersion/resetGeneration conditional matching remains pending Member 2 contract extension approval.",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${CorridorStateTableName}",
+        "Key": {
+          "PK": {
+            "S.$": "States.Format('CORRIDOR#{}', $.corridorId)"
+          },
+          "SK": {
+            "S.$": "States.Format('GH#{}', $.geohash)"
+          }
+        },
+        "UpdateExpression": "SET lastExecutionArn = :execArn, lastWorkflowTransition = :label, lastWorkflowUpdatedMs = :ts",
+        "ConditionExpression": "attribute_exists(PK) AND (attribute_not_exists(lastUpdatedMs) OR lastUpdatedMs <= :ts)",
+        "ExpressionAttributeValues": {
+          ":execArn": {
+            "S.$": "$$.Execution.Id"
+          },
+          ":label": {
+            "S.$": "$.transitionMeta.transitionLabel"
+          },
+          ":ts": {
+            "N.$": "States.JsonToString($.timestampMs)"
+          }
+        }
+      },
+      "ResultPath": "$.dynamoUpdateResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.InternalServerError",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ConditionalCheckFailedException"
+          ],
+          "Comment": "Stale execution or segment deleted by reset; skip safely without failing or recreating item.",
+          "ResultPath": "$.conditionalSkip",
+          "Next": "LogEscalationMetric"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.dynamoError",
+          "Next": "WorkflowFailed"
+        }
+      ],
+      "Next": "LogEscalationMetric"
+    },
+    "LogEscalationMetric": {
+      "Type": "Task",
+      "Comment": "Publish hazard transition and consensus score metrics to CloudWatch namespace ZeroVis/Corridor.",
+      "Resource": "arn:aws:states:::aws-sdk:cloudwatch:putMetricData",
+      "Parameters": {
+        "Namespace": "ZeroVis/Corridor",
+        "MetricData": [
+          {
+            "MetricName": "StateTransitionCount",
+            "Dimensions": [
+              {
+                "Name": "CorridorId",
+                "Value.$": "$.corridorId"
+              },
+              {
+                "Name": "NewState",
+                "Value.$": "$.newState"
+              }
+            ],
+            "Value": 1,
+            "Unit": "Count"
+          },
+          {
+            "MetricName": "ConsensusScore",
+            "Dimensions": [
+              {
+                "Name": "CorridorId",
+                "Value.$": "$.corridorId"
+              }
+            ],
+            "Value.$": "$.consensusScore",
+            "Unit": "None"
+          }
+        ]
+      },
+      "ResultPath": "$.metricResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "CloudWatch.InternalServiceFault",
+            "CloudWatch.LimitExceededException",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Comment": "Metric emission failure is non-fatal to workflow completion.",
+          "ResultPath": "$.metricError",
+          "Next": "Done"
+        }
+      ],
+      "Next": "Done"
+    },
+    "Done": {
+      "Type": "Succeed",
+      "Comment": "Corridor state escalation workflow completed cleanly."
+    },
+    "InvalidEscalationInput": {
+      "Type": "Fail",
+      "Error": "InvalidEscalationInput",
+      "Cause": "Missing or invalid required locked Step Functions input fields."
+    },
+    "WorkflowFailed": {
+      "Type": "Fail",
+      "Error": "WorkflowExecutionFailed",
+      "Cause": "Failed to update corridor workflow metadata in DynamoDB."
+    }
+  }
+}

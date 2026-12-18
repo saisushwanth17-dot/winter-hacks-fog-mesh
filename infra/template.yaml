@@ -1,0 +1,328 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  ZeroVis (Winter Hacks 2026 - Team Impact Titans) serverless infrastructure in ap-south-1.
+  Integrates ZeroVisHttpApi, FogTelemetryEventsTable, CorridorSegmentStateTable,
+  TelemetryFunction (POST /telemetry), CorridorStateFunction (GET /corridor/{corridorId}/state),
+  and VoiceAlertFunction (POST /voice/alert).
+  CorridorResetFunction (POST /corridor/{corridorId}/reset) and FogEscalationStateMachine
+  remain intentionally excluded until Member 2 adds reset authorization, corridor allowlisting,
+  and atomic stateVersion / resetGeneration conditional-write concurrency protection.
+
+Parameters:
+  AmplifyOrigin:
+    Type: String
+    Default: ""
+    Description: Optional deployed AWS Amplify HTTPS origin (e.g. https://main.xxxx.amplifyapp.com) added to HTTP API CORS.
+  MockPolly:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Set to true only for mock audio testing; false invokes live Amazon Polly.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues:
+      - 7
+      - 14
+      - 30
+    Description: CloudWatch Logs retention period in days.
+  ApiThrottleRateLimit:
+    Type: Number
+    Default: 25
+    MinValue: 1
+    MaxValue: 500
+    Description: Steady-state requests per second limit on HTTP API default stage.
+  ApiThrottleBurstLimit:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    MaxValue: 1000
+    Description: Burst request limit on HTTP API default stage.
+
+Conditions:
+  HasAmplifyOrigin: !Not [!Equals [!Ref AmplifyOrigin, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Architectures:
+      - x86_64
+    Timeout: 10
+    MemorySize: 256
+    Tags:
+      Project: ZeroVis
+      Team: ImpactTitans
+      Event: WinterHacks2026
+      ManagedBy: SAM
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. API Edge: Amazon API Gateway HTTP API (v2) with managed CORS & throttling
+  #    Implemented routes:
+  #      - POST /telemetry
+  #      - GET  /corridor/{corridorId}/state
+  #      - POST /voice/alert
+  #    Excluded route (security blocker):
+  #      - POST /corridor/{corridorId}/reset (lacks authorization & allowlisting)
+  # ---------------------------------------------------------------------------
+  ZeroVisHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ApiThrottleRateLimit
+        ThrottlingBurstLimit: !Ref ApiThrottleBurstLimit
+      CorsConfiguration:
+        AllowOrigins: !If
+          - HasAmplifyOrigin
+          - - http://localhost:5173
+            - !Ref AmplifyOrigin
+          - - http://localhost:5173
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Amz-Date
+          - X-Api-Key
+          - X-Amz-Security-Token
+        MaxAge: 3600
+      Tags:
+        Project: ZeroVis
+        Team: ImpactTitans
+        Event: WinterHacks2026
+        Component: ApiEdge
+
+  # ---------------------------------------------------------------------------
+  # 2. Data Layer: Amazon DynamoDB (PAY_PER_REQUEST, key-only AttributeDefinitions)
+  #    Note: FogTelemetryEvents uses 600s TTL (expiresAt) for async cleanup;
+  #    the 180s active consensus window is enforced by application logic.
+  # ---------------------------------------------------------------------------
+  FogTelemetryEventsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: ZeroVis
+        - Key: Team
+          Value: ImpactTitans
+        - Key: Event
+          Value: WinterHacks2026
+        - Key: Component
+          Value: TelemetryStore
+
+  CorridorSegmentStateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      Tags:
+        - Key: Project
+          Value: ZeroVis
+        - Key: Team
+          Value: ImpactTitans
+        - Key: Event
+          Value: WinterHacks2026
+        - Key: Component
+          Value: StateStore
+
+  # ---------------------------------------------------------------------------
+  # 3. CloudWatch Log Groups (14-day default retention, matched to function names)
+  # ---------------------------------------------------------------------------
+  TelemetryLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-telemetry
+      RetentionInDays: !Ref LogRetentionDays
+
+  CorridorStateLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-corridor-state
+      RetentionInDays: !Ref LogRetentionDays
+
+  VoiceAlertLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-voice-alert
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------------------------------------------------------------------------
+  # 4. Member 2 Consensus & State Lambdas (Synced from dev @ dc83c22)
+  #    Note: PYTHONPATH includes /var/task/consensus so Member 2's flat fallback
+  #    imports (`from decay import ...` and `from shared...`) resolve cleanly
+  #    alongside Lambda's /var/runtime boto3 without modifying Member 2's code.
+  #    STATE_MACHINE_ARN is intentionally omitted until concurrency guards exist.
+  # ---------------------------------------------------------------------------
+  TelemetryFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: TelemetryLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-telemetry
+      Description: Ingests vehicle telemetry, computes GeoHash time-decay consensus, and writes DynamoDB state.
+      CodeUri: ../backend/
+      Handler: consensus.handler.telemetry_handler
+      Runtime: python3.11
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          TELEMETRY_TABLE_NAME: !Ref FogTelemetryEventsTable
+          SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
+          PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowTelemetryTableWriteAndQuery
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource: !GetAtt FogTelemetryEventsTable.Arn
+            - Sid: AllowSegmentStateReadAndWrite
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt CorridorSegmentStateTable.Arn
+      Events:
+        TelemetryApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /telemetry
+            Method: POST
+
+  CorridorStateFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: CorridorStateLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-corridor-state
+      Description: Queries CorridorSegmentState DynamoDB table for live UI corridor polling.
+      CodeUri: ../backend/
+      Handler: consensus.handler.get_state_handler
+      Runtime: python3.11
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
+          PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowSegmentStateReadOnlyQuery
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt CorridorSegmentStateTable.Arn
+      Events:
+        CorridorStateApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /corridor/{corridorId}/state
+            Method: GET
+
+  # ---------------------------------------------------------------------------
+  # 5. Member 3 Voice Lambda (Amazon Polly)
+  #    Note: AWS_REGION is intentionally omitted (Lambda provides it automatically).
+  # ---------------------------------------------------------------------------
+  VoiceAlertFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: VoiceAlertLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-voice-alert
+      Description: Synthesizes Hindi/English fog safety MP3 alerts via Amazon Polly (Kajal/Aditi).
+      CodeUri: ../backend/voice/
+      Handler: handler.lambda_handler
+      Runtime: python3.11
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          MOCK_POLLY: !Ref MockPolly
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowPollySpeechSynthesis
+              Effect: Allow
+              Action:
+                - polly:SynthesizeSpeech
+              Resource: '*'
+      Events:
+        VoiceAlertApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /voice/alert
+            Method: POST
+
+  # ---------------------------------------------------------------------------
+  # 6. Excluded Pending Security / Concurrency Resolution (NOT DEPLOYABLE YET)
+  #    - CorridorResetFunction (POST /corridor/{corridorId}/reset):
+  #        Blocked on missing authorization & corridor allowlisting in
+  #        backend/consensus/handler.py:reset_corridor_handler.
+  #    - FogEscalationStateMachine (infra/statemachine/fog_escalation.asl.json):
+  #        Blocked on missing stateVersion / resetGeneration conditional-write
+  #        protection in backend/consensus/handler.py:telemetry_handler.
+  # ---------------------------------------------------------------------------
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base HTTPS URL for ZeroVis HTTP API (configure as VITE_API_BASE_URL in Amplify).
+    Value: !Sub https://${ZeroVisHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  FogTelemetryEventsTableName:
+    Description: Generated DynamoDB table name for raw vehicle telemetry events.
+    Value: !Ref FogTelemetryEventsTable
+  CorridorSegmentStateTableName:
+    Description: Generated DynamoDB table name for corridor segment state snapshots.
+    Value: !Ref CorridorSegmentStateTable
+  TelemetryFunctionName:
+    Description: Lambda function name for POST /telemetry.
+    Value: !Ref TelemetryFunction
+  CorridorStateFunctionName:
+    Description: Lambda function name for GET /corridor/{corridorId}/state.
+    Value: !Ref CorridorStateFunction
+  VoiceAlertFunctionName:
+    Description: Lambda function name for POST /voice/alert.
+    Value: !Ref VoiceAlertFunction
+  # StateMachineArn: Pending Member 2 stateVersion / resetGeneration concurrency contract before wiring FogEscalationStateMachine.
