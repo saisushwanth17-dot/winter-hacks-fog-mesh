@@ -1,0 +1,227 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  ZeroVis (Winter Hacks 2026 - Team Impact Titans) serverless infrastructure in ap-south-1.
+  Implements confirmed DynamoDB tables, HTTP API Gateway edge, and Member 3 VoiceAlertFunction.
+  Member 2 consensus Lambdas and FogEscalationStateMachine wiring remain intentionally pending
+  until Member 2 source code and stateVersion/resetGeneration concurrency contracts are confirmed.
+
+Parameters:
+  AmplifyOrigin:
+    Type: String
+    Default: ""
+    Description: Optional deployed AWS Amplify HTTPS origin (e.g. https://main.xxxx.amplifyapp.com) added to HTTP API CORS.
+  MockPolly:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Set to true only for mock audio testing; false invokes live Amazon Polly.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues:
+      - 7
+      - 14
+      - 30
+    Description: CloudWatch Logs retention period in days.
+  ApiThrottleRateLimit:
+    Type: Number
+    Default: 25
+    MinValue: 1
+    MaxValue: 500
+    Description: Steady-state requests per second limit on HTTP API default stage.
+  ApiThrottleBurstLimit:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    MaxValue: 1000
+    Description: Burst request limit on HTTP API default stage.
+
+Conditions:
+  HasAmplifyOrigin: !Not [!Equals [!Ref AmplifyOrigin, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Architectures:
+      - x86_64
+    Timeout: 10
+    MemorySize: 256
+    Tags:
+      Project: ZeroVis
+      Team: ImpactTitans
+      Event: WinterHacks2026
+      ManagedBy: SAM
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. API Edge: Amazon API Gateway HTTP API (v2) with managed CORS & throttling
+  #    Implemented routes: POST /voice/alert (Member 3 verified)
+  #    Pending routes (Member 2 unavailable):
+  #      - POST /telemetry
+  #      - GET  /corridor/{corridorId}/state
+  #      - POST /corridor/{corridorId}/reset (requires authorization decision)
+  # ---------------------------------------------------------------------------
+  ZeroVisHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ApiThrottleRateLimit
+        ThrottlingBurstLimit: !Ref ApiThrottleBurstLimit
+      CorsConfiguration:
+        AllowOrigins: !If
+          - HasAmplifyOrigin
+          - - http://localhost:5173
+            - !Ref AmplifyOrigin
+          - - http://localhost:5173
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Amz-Date
+          - X-Api-Key
+          - X-Amz-Security-Token
+        MaxAge: 3600
+      Tags:
+        Project: ZeroVis
+        Team: ImpactTitans
+        Event: WinterHacks2026
+        Component: ApiEdge
+
+  # ---------------------------------------------------------------------------
+  # 2. Data Layer: Amazon DynamoDB (PAY_PER_REQUEST, key-only AttributeDefinitions)
+  #    Note: FogTelemetryEvents uses 600s TTL (expiresAt) for async cleanup;
+  #    the 180s active consensus window is enforced by application logic.
+  # ---------------------------------------------------------------------------
+  FogTelemetryEventsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: ZeroVis
+        - Key: Team
+          Value: ImpactTitans
+        - Key: Event
+          Value: WinterHacks2026
+        - Key: Component
+          Value: TelemetryStore
+
+  CorridorSegmentStateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      Tags:
+        - Key: Project
+          Value: ZeroVis
+        - Key: Team
+          Value: ImpactTitans
+        - Key: Event
+          Value: WinterHacks2026
+        - Key: Component
+          Value: StateStore
+
+  # ---------------------------------------------------------------------------
+  # 3. CloudWatch Log Group & Verified Member 3 Voice Lambda (Amazon Polly)
+  #    Note: AWS_REGION is intentionally omitted (Lambda provides it automatically).
+  # ---------------------------------------------------------------------------
+  VoiceAlertLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-voice-alert
+      RetentionInDays: !Ref LogRetentionDays
+
+  VoiceAlertFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: VoiceAlertLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-voice-alert
+      Description: Synthesizes Hindi/English fog safety MP3 alerts via Amazon Polly (Kajal/Aditi).
+      CodeUri: ../backend/voice/
+      Handler: handler.lambda_handler
+      Runtime: python3.11
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          MOCK_POLLY: !Ref MockPolly
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowPollySpeechSynthesis
+              Effect: Allow
+              Action:
+                - polly:SynthesizeSpeech
+              Resource: '*'
+      Events:
+        VoiceAlertApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /voice/alert
+            Method: POST
+
+  # ---------------------------------------------------------------------------
+  # 4. Pending Member 2 & Step Functions Resources (NOT YET WIRED)
+  #    Inspected on unmerged origin/feat/consensus-engine (89defc4):
+  #      - TelemetryFunction (POST /telemetry) -> consensus.handler.telemetry_handler
+  #      - CorridorStateFunction (GET /corridor/{corridorId}/state) -> consensus.handler.get_state_handler
+  #      - CorridorResetFunction (POST /corridor/{corridorId}/reset) -> consensus.handler.reset_corridor_handler
+  #      - Expected env vars: TELEMETRY_TABLE_NAME, SEGMENT_TABLE_NAME, STATE_MACHINE_ARN
+  #    Excluded intentionally until:
+  #      1. feat/consensus-engine (89defc4) is merged into dev.
+  #      2. CodeUri/import path is aligned (backend/shared vs consensus flat fallback).
+  #      3. TelemetryFunction + FogEscalationStateMachine implement atomic
+  #         stateVersion / resetGeneration conditional concurrency protection.
+  #      4. CorridorResetFunction enforces corridor allowlisting and authorization.
+  # ---------------------------------------------------------------------------
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base HTTPS URL for ZeroVis HTTP API (configure as VITE_API_BASE_URL in Amplify).
+    Value: !Sub https://${ZeroVisHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  FogTelemetryEventsTableName:
+    Description: Generated DynamoDB table name for raw vehicle telemetry events.
+    Value: !Ref FogTelemetryEventsTable
+  CorridorSegmentStateTableName:
+    Description: Generated DynamoDB table name for corridor segment state snapshots.
+    Value: !Ref CorridorSegmentStateTable
+  VoiceAlertFunctionName:
+    Description: Lambda function name for POST /voice/alert.
+    Value: !Ref VoiceAlertFunction
+  # StateMachineArn: Pending Member 2 & stateVersion/resetGeneration contract approval before wiring FogEscalationStateMachine.

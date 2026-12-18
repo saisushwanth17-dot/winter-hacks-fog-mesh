@@ -1,0 +1,30 @@
+# Sanitized AWS SAM CLI configuration example for ZeroVis (Winter Hacks 2026)
+# Usage:
+#   Copy this file to `infra/samconfig.toml` (which is gitignored by root `.gitignore`):
+#     Copy-Item infra/samconfig.example.toml infra/samconfig.toml
+#   Run SAM commands from inside `infra/` (e.g., `sam validate`, `sam build`),
+#   or pass `--template-file infra/template.yaml` from the repository root.
+# NEVER commit AWS credentials, account IDs, or personal deploy overrides.
+
+version = 0.1
+
+[default.global.parameters]
+stack_name = "zerovis"
+region = "ap-south-1"
+
+[default.validate.parameters]
+template_file = "template.yaml"
+lint = true
+
+[default.build.parameters]
+template_file = "template.yaml"
+use_container = false
+
+[default.deploy.parameters]
+template_file = "template.yaml"
+stack_name = "zerovis"
+region = "ap-south-1"
+capabilities = "CAPABILITY_IAM"
+resolve_s3 = true
+confirm_changeset = true
+fail_on_empty_changeset = false
