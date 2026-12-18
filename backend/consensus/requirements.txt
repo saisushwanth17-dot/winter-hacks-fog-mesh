@@ -1,0 +1,2 @@
+# Pure Python 3.11 + boto3 (provided by AWS Lambda runtime).
+# Zero C-compiled dependencies for cross-platform SAM zip packaging.
