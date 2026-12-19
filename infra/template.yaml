@@ -4,10 +4,8 @@ Description: >
   ZeroVis (Winter Hacks 2026 - Team Impact Titans) serverless infrastructure in ap-south-1.
   Integrates ZeroVisHttpApi, FogTelemetryEventsTable, CorridorSegmentStateTable,
   TelemetryFunction (POST /telemetry), CorridorStateFunction (GET /corridor/{corridorId}/state),
-  and VoiceAlertFunction (POST /voice/alert).
-  CorridorResetFunction (POST /corridor/{corridorId}/reset) and FogEscalationStateMachine
-  remain intentionally excluded until Member 2 adds reset authorization, corridor allowlisting,
-  and atomic stateVersion / resetGeneration conditional-write concurrency protection.
+  CorridorResetFunction (POST /corridor/{corridorId}/reset), VoiceAlertFunction (POST /voice/alert),
+  and FogEscalationStateMachine (Standard Step Functions workflow).
 
 Parameters:
   AmplifyOrigin:
@@ -64,9 +62,8 @@ Resources:
   #    Implemented routes:
   #      - POST /telemetry
   #      - GET  /corridor/{corridorId}/state
+  #      - POST /corridor/{corridorId}/reset
   #      - POST /voice/alert
-  #    Excluded route (security blocker):
-  #      - POST /corridor/{corridorId}/reset (lacks authorization & allowlisting)
   # ---------------------------------------------------------------------------
   ZeroVisHttpApi:
     Type: AWS::Serverless::HttpApi
@@ -80,7 +77,7 @@ Resources:
           - HasAmplifyOrigin
           - - http://localhost:5173
             - !Ref AmplifyOrigin
-          - - http://localhost:5173
+          - - '*'
         AllowMethods:
           - GET
           - POST
@@ -185,19 +182,53 @@ Resources:
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}-voice-alert
       RetentionInDays: !Ref LogRetentionDays
 
+  CorridorResetLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-corridor-reset
+      RetentionInDays: !Ref LogRetentionDays
+
   # ---------------------------------------------------------------------------
-  # 4. Member 2 Consensus & State Lambdas (Synced from dev @ dc83c22)
-  #    Note: PYTHONPATH includes /var/task/consensus so Member 2's flat fallback
-  #    imports (`from decay import ...` and `from shared...`) resolve cleanly
-  #    alongside Lambda's /var/runtime boto3 without modifying Member 2's code.
-  #    STATE_MACHINE_ARN is intentionally omitted until concurrency guards exist.
+  # 4. Member 2 Consensus, State & Reset Lambdas + Step Functions State Machine
   # ---------------------------------------------------------------------------
+  FogEscalationStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub ${AWS::StackName}-fog-escalation
+      Type: STANDARD
+      DefinitionUri: statemachine/fog_escalation.asl.json
+      DefinitionSubstitutions:
+        CorridorStateTableName: !Ref CorridorSegmentStateTable
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowConditionalCorridorStateUpdate
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt CorridorSegmentStateTable.Arn
+            - Sid: AllowCorridorEscalationMetrics
+              Effect: Allow
+              Action:
+                - cloudwatch:PutMetricData
+              Resource: '*'
+              Condition:
+                StringEquals:
+                  cloudwatch:namespace: ZeroVis/Corridor
+      Tags:
+        Project: ZeroVis
+        Team: ImpactTitans
+        Event: WinterHacks2026
+        Component: EscalationWorkflow
+
   TelemetryFunction:
     Type: AWS::Serverless::Function
     DependsOn: TelemetryLogGroup
     Properties:
       FunctionName: !Sub ${AWS::StackName}-telemetry
-      Description: Ingests vehicle telemetry, computes GeoHash time-decay consensus, and writes DynamoDB state.
+      Description: Ingests vehicle telemetry, computes GeoHash time-decay consensus, and triggers Step Functions.
       CodeUri: ../backend/
       Handler: consensus.handler.telemetry_handler
       Runtime: python3.11
@@ -207,6 +238,7 @@ Resources:
         Variables:
           TELEMETRY_TABLE_NAME: !Ref FogTelemetryEventsTable
           SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
+          STATE_MACHINE_ARN: !Ref FogEscalationStateMachine
           PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
       Policies:
         - Version: '2012-10-17'
@@ -223,6 +255,11 @@ Resources:
                 - dynamodb:GetItem
                 - dynamodb:PutItem
               Resource: !GetAtt CorridorSegmentStateTable.Arn
+            - Sid: AllowStartFogEscalationWorkflow
+              Effect: Allow
+              Action:
+                - states:StartExecution
+              Resource: !Ref FogEscalationStateMachine
       Events:
         TelemetryApi:
           Type: HttpApi
@@ -262,6 +299,48 @@ Resources:
             Path: /corridor/{corridorId}/state
             Method: GET
 
+  CorridorResetFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: CorridorResetLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-corridor-reset
+      Description: Resets allowlisted corridor telemetry and segment state for live demo replay.
+      CodeUri: ../backend/
+      Handler: consensus.handler.reset_corridor_handler
+      Runtime: python3.11
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          TELEMETRY_TABLE_NAME: !Ref FogTelemetryEventsTable
+          SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
+          ALLOWED_RESET_CORRIDORS: yamuna-expressway,agra-lucknow,agra-lucknow-expressway,nh-44
+          PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowTelemetryTableReset
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:BatchWriteItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt FogTelemetryEventsTable.Arn
+            - Sid: AllowSegmentStateReset
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:BatchWriteItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt CorridorSegmentStateTable.Arn
+      Events:
+        CorridorResetApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /corridor/{corridorId}/reset
+            Method: POST
+
   # ---------------------------------------------------------------------------
   # 5. Member 3 Voice Lambda (Amazon Polly)
   #    Note: AWS_REGION is intentionally omitted (Lambda provides it automatically).
@@ -296,20 +375,13 @@ Resources:
             Path: /voice/alert
             Method: POST
 
-  # ---------------------------------------------------------------------------
-  # 6. Excluded Pending Security / Concurrency Resolution (NOT DEPLOYABLE YET)
-  #    - CorridorResetFunction (POST /corridor/{corridorId}/reset):
-  #        Blocked on missing authorization & corridor allowlisting in
-  #        backend/consensus/handler.py:reset_corridor_handler.
-  #    - FogEscalationStateMachine (infra/statemachine/fog_escalation.asl.json):
-  #        Blocked on missing stateVersion / resetGeneration conditional-write
-  #        protection in backend/consensus/handler.py:telemetry_handler.
-  # ---------------------------------------------------------------------------
-
 Outputs:
   ApiBaseUrl:
     Description: Base HTTPS URL for ZeroVis HTTP API (configure as VITE_API_BASE_URL in Amplify).
     Value: !Sub https://${ZeroVisHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  StateMachineArn:
+    Description: ARN for FogEscalationStateMachine Standard Step Functions workflow.
+    Value: !Ref FogEscalationStateMachine
   FogTelemetryEventsTableName:
     Description: Generated DynamoDB table name for raw vehicle telemetry events.
     Value: !Ref FogTelemetryEventsTable
@@ -322,7 +394,9 @@ Outputs:
   CorridorStateFunctionName:
     Description: Lambda function name for GET /corridor/{corridorId}/state.
     Value: !Ref CorridorStateFunction
+  CorridorResetFunctionName:
+    Description: Lambda function name for POST /corridor/{corridorId}/reset.
+    Value: !Ref CorridorResetFunction
   VoiceAlertFunctionName:
     Description: Lambda function name for POST /voice/alert.
     Value: !Ref VoiceAlertFunction
-  # StateMachineArn: Pending Member 2 stateVersion / resetGeneration concurrency contract before wiring FogEscalationStateMachine.

@@ -1,18 +1,15 @@
 /**
  * Driver Audio HUD & Amazon Polly Interface Adapter
  * ---------------------------------------------------------------------------
- * Prepares structured Amazon Polly Neural TTS / SSML payloads for English
- * and Hindi driver safety advisories.
- *
- * NOTE: AWS credentials and backend Lambda/API Gateway integration are NOT
- * implemented in this frontend-only module. Local audio playback uses browser
- * Web Speech API synthesis + Web Audio API tones as an offline demo preview.
+ * Plays real Base64 MP3 audio synthesized by POST /voice/alert (Amazon Polly
+ * Kajal/Aditi) and falls back cleanly to browser Web Speech API only when the
+ * backend API is unreachable.
  */
 
 export const POLLY_INTEGRATION_STATUS = {
-  connected: false,
-  statusCode: "NEURAL_SSML_LOCAL_SYNTHESIS",
-  label: "AMAZON POLLY SSML · LOCAL WEB SPEECH ENGINE",
+  connected: true,
+  statusCode: "AMAZON_POLLY_API_WIRED",
+  label: "AMAZON POLLY NEURAL · API GATEWAY",
 };
 
 export const POLLY_VOICE_PROFILES = {
@@ -94,9 +91,9 @@ const WARNING_MESSAGES = {
 };
 
 const DEFAULT_PARAMS_BY_RISK = {
-  CLEAR: { speed: 80, visibility: 500 },
-  PATCHY_FOG: { speed: 50, visibility: 120 },
-  PILEUP_RISK: { speed: 20, visibility: 20 },
+  CLEAR: { speed: 90, visibility: 500 },
+  PATCHY_FOG: { speed: 45, visibility: 120 },
+  PILEUP_RISK: { speed: 25, visibility: 20 },
 };
 
 function escapeXml(value) {
@@ -196,6 +193,7 @@ export class LocalDriverAudioPreview {
     this.speechTimeout = null;
     this.speakDelayTimeout = null;
     this.activeOscillators = [];
+    this.activeAudioElement = null;
     this.onStateChange = null;
   }
 
@@ -325,6 +323,56 @@ export class LocalDriverAudioPreview {
     this.speechTimeout = window.setTimeout(finishPlayback, 2400);
   }
 
+  /**
+   * Plays Base64-encoded MP3 returned by POST /voice/alert (Amazon Polly).
+   * Returns true if playback started cleanly; falls back on error.
+   */
+  async playPollyAudio({ audioBase64, risk = "CLEAR", onStateChange }) {
+    this.stop();
+    if (!audioBase64 || typeof window === "undefined" || typeof Audio === "undefined") {
+      return false;
+    }
+
+    this.activePlaybackId += 1;
+    const playbackId = this.activePlaybackId;
+    this.onStateChange = onStateChange || null;
+    this.playAlertChime(risk);
+
+    this.isSpeaking = true;
+    this.onStateChange?.(true);
+
+    const finishPlayback = () => {
+      if (this.activePlaybackId !== playbackId) return;
+      this.clearTimers();
+      if (this.activeAudioElement) {
+        this.activeAudioElement.onended = null;
+        this.activeAudioElement.onerror = null;
+        this.activeAudioElement = null;
+      }
+      this.isSpeaking = false;
+      this.onStateChange?.(false);
+    };
+
+    try {
+      const audio = new Audio(`data:audio/mpeg;base64,${audioBase64}`);
+      this.activeAudioElement = audio;
+      audio.onended = finishPlayback;
+      audio.onerror = finishPlayback;
+      this.speechTimeout = window.setTimeout(finishPlayback, 8000);
+      await audio.play();
+      if (this.activePlaybackId !== playbackId) {
+        return "cancelled";
+      }
+      return true;
+    } catch {
+      if (this.activePlaybackId !== playbackId) {
+        return "cancelled";
+      }
+      finishPlayback();
+      return false;
+    }
+  }
+
   clearTimers() {
     if (this.speechTimeout) {
       clearTimeout(this.speechTimeout);
@@ -339,6 +387,18 @@ export class LocalDriverAudioPreview {
   stop() {
     this.activePlaybackId += 1;
     this.clearTimers();
+
+    if (this.activeAudioElement) {
+      try {
+        this.activeAudioElement.pause();
+        this.activeAudioElement.currentTime = 0;
+      } catch {
+        // Ignore audio element stop errors
+      }
+      this.activeAudioElement.onended = null;
+      this.activeAudioElement.onerror = null;
+      this.activeAudioElement = null;
+    }
 
     this.activeOscillators.forEach((osc) => {
       try {

@@ -58,9 +58,9 @@ def compute_vehicle_risk(
     decel_delta = max(0.0, prev_speed_kmph - speed_kmph)
     decel_risk = min(1.0, decel_delta / 60.0)
 
-    # 2. Low absolute speed (below 35 km/h on an expressway is hazardous)
-    if speed_kmph < 35.0:
-        low_speed_risk = max(0.0, min(1.0, (35.0 - speed_kmph) / 35.0))
+    # 2. Low absolute speed (below 45 km/h on a 100 km/h expressway is hazardous)
+    if speed_kmph < 45.0:
+        low_speed_risk = max(0.0, min(1.0, (45.0 - speed_kmph) / 45.0))
     else:
         low_speed_risk = 0.0
 
