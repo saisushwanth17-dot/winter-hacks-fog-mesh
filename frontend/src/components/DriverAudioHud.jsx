@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { RISK_LEVELS } from "../data/demoScenarios";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DEFAULT_CORRIDOR_ID, RISK_LEVELS } from "../data/demoScenarios";
+import { requestVoiceAlert } from "../services/apiClient";
 import {
   LocalDriverAudioPreview,
   POLLY_VOICE_PROFILES,
@@ -19,17 +20,25 @@ export default function DriverAudioHud({
   recommendedSpeed,
   visibilityMeters,
   activeGeohash,
+  corridorId = DEFAULT_CORRIDOR_ID,
+  onVoiceTelemetry,
 }) {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [showPollyPayload, setShowPollyPayload] = useState(false);
+  const [liveVoiceMeta, setLiveVoiceMeta] = useState(null);
   const canvasRef = useRef(null);
   const audioEngineRef = useRef(null);
   const prevTriggerKeyRef = useRef("");
-  const latestSpokenRef = useRef("");
+  const latestContextRef = useRef(null);
+  const voiceReqTokenRef = useRef(0);
+  const isMountedRef = useRef(true);
 
-  if (!audioEngineRef.current) {
-    audioEngineRef.current = new LocalDriverAudioPreview();
-  }
+  const getAudioEngine = useCallback(() => {
+    if (!audioEngineRef.current) {
+      audioEngineRef.current = new LocalDriverAudioPreview();
+    }
+    return audioEngineRef.current;
+  }, []);
 
   const riskInfo = RISK_LEVELS[risk] || RISK_LEVELS.CLEAR;
   const voiceProfile =
@@ -47,8 +56,6 @@ export default function DriverAudioHud({
     [risk, language, activeGeohash, recommendedSpeed, visibilityMeters]
   );
 
-  latestSpokenRef.current = warning.spoken;
-
   const pollyPayload = useMemo(
     () =>
       buildPollySynthesizePayload({
@@ -62,25 +69,125 @@ export default function DriverAudioHud({
     [risk, scenario, language, recommendedSpeed, visibilityMeters, activeGeohash]
   );
 
-  const triggerLocalVoicePreview = () => {
-    const engine = audioEngineRef.current;
-    if (!engine || !armed) return;
+  const triggerPollyOrFallback = useCallback(
+    async (ctx) => {
+      const reqToken = ++voiceReqTokenRef.current;
+      const engine = getAudioEngine();
+      const safeHandleState = (speakingNow) => {
+        if (isMountedRef.current) {
+          setIsSpeaking(speakingNow);
+        }
+      };
 
-    engine.speakAlert({
-      text: latestSpokenRef.current,
-      language,
+      try {
+        const distanceMeters =
+          ctx.visibilityMeters > 0 ? Math.max(50, ctx.visibilityMeters) : 400;
+        const resp = await requestVoiceAlert({
+          corridorId: ctx.corridorId,
+          geohash: ctx.activeGeohash,
+          state: ctx.risk,
+          language: ctx.languageCode,
+          distanceMeters,
+          recommendedSpeedKmph: Math.max(1, Math.min(250, ctx.recommendedSpeed)),
+        });
+
+        if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
+          return;
+        }
+        setLiveVoiceMeta(
+          resp.alertText
+            ? { text: resp.alertText, language: ctx.language, risk: ctx.risk }
+            : null
+        );
+        onVoiceTelemetry?.({
+          voiceId: resp.voiceId || "Kajal",
+          voiceLatencyMs: resp.latencyMs,
+          voiceCached: Boolean(resp.cached),
+          voiceFallback: false,
+        });
+
+        const playResult = await engine.playPollyAudio({
+          audioBase64: resp.audioBase64,
+          risk: ctx.risk,
+          onStateChange: safeHandleState,
+        });
+        if (
+          !isMountedRef.current ||
+          voiceReqTokenRef.current !== reqToken ||
+          playResult === true ||
+          playResult === "cancelled"
+        ) {
+          return;
+        }
+      } catch {
+        if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
+          return;
+        }
+        // Backend unreachable or autoplay blocked: fall back cleanly to Web Speech API
+      }
+
+      if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
+        return;
+      }
+      setLiveVoiceMeta(null);
+      onVoiceTelemetry?.({
+        voiceId: "WebSpeech",
+        voiceLatencyMs: null,
+        voiceCached: false,
+        voiceFallback: true,
+      });
+      engine.speakAlert({
+        text: ctx.fallbackSpoken,
+        language: ctx.language,
+        risk: ctx.risk,
+        onStateChange: safeHandleState,
+      });
+    },
+    [getAudioEngine, onVoiceTelemetry]
+  );
+
+  useEffect(() => {
+    latestContextRef.current = {
+      corridorId,
+      activeGeohash,
       risk,
-      onStateChange: setIsSpeaking,
-    });
+      language,
+      languageCode: voiceProfile.languageCode,
+      visibilityMeters,
+      recommendedSpeed,
+      fallbackSpoken: warning.spoken,
+    };
+  }, [
+    corridorId,
+    activeGeohash,
+    risk,
+    language,
+    voiceProfile.languageCode,
+    visibilityMeters,
+    recommendedSpeed,
+    warning.spoken,
+  ]);
+
+  const triggerLocalVoicePreview = () => {
+    if (!armed || !latestContextRef.current) return;
+    void triggerPollyOrFallback(latestContextRef.current);
   };
 
-  // Announce once per scenario/risk/language transition while armed;
-  // stop immediately when disarmed and prevent overlapping or repeated speech.
+  // Announce automatically when armed on PATCHY_FOG / PILEUP_RISK transitions or language switch
   useEffect(() => {
-    const engine = audioEngineRef.current;
+    const engine = getAudioEngine();
     if (!armed) {
-      engine?.stop();
-      setIsSpeaking(false);
+      voiceReqTokenRef.current += 1;
+      engine.stop();
+      prevTriggerKeyRef.current = "";
+      return;
+    }
+
+    if (risk !== "PATCHY_FOG" && risk !== "PILEUP_RISK") {
+      if (scenario === "NORMAL") {
+        voiceReqTokenRef.current += 1;
+        engine.stop();
+      }
       prevTriggerKeyRef.current = "";
       return;
     }
@@ -89,30 +196,29 @@ export default function DriverAudioHud({
     if (prevTriggerKeyRef.current === triggerKey) {
       return;
     }
-
     prevTriggerKeyRef.current = triggerKey;
 
     const timer = window.setTimeout(() => {
-      engine?.speakAlert({
-        text: latestSpokenRef.current,
-        language,
-        risk,
-        onStateChange: setIsSpeaking,
-      });
-    }, 80);
+      if (latestContextRef.current) {
+        void triggerPollyOrFallback(latestContextRef.current);
+      }
+    }, 110);
 
     return () => {
       clearTimeout(timer);
     };
-  }, [armed, scenario, risk, language]);
+  }, [armed, scenario, risk, language, getAudioEngine, triggerPollyOrFallback]);
 
   // Cleanup audio on unmount
   useEffect(() => {
-    const engine = audioEngineRef.current;
+    isMountedRef.current = true;
     return () => {
-      engine?.stop();
+      isMountedRef.current = false;
+      audioEngineRef.current?.stop();
     };
   }, []);
+
+  const speakingActive = armed && isSpeaking;
 
   // Waveform visualizer: animates ONLY while armed AND speech is playing
   useEffect(() => {
@@ -138,7 +244,6 @@ export default function DriverAudioHud({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, width, height);
 
-      // Center baseline
       ctx.strokeStyle = "rgba(161, 161, 170, 0.16)";
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -146,14 +251,11 @@ export default function DriverAudioHud({
       ctx.lineTo(width, height / 2);
       ctx.stroke();
 
-      const samples = audioEngineRef.current.sampleWaveformBars(
-        WAVEFORM_BAR_COUNT,
-        {
-          armed,
-          isSpeaking,
-          tick,
-        }
-      );
+      const samples = getAudioEngine().sampleWaveformBars(WAVEFORM_BAR_COUNT, {
+        armed,
+        isSpeaking: speakingActive,
+        tick,
+      });
 
       const gap = 3;
       const barWidth = Math.max(
@@ -161,8 +263,7 @@ export default function DriverAudioHud({
         (width - gap * (WAVEFORM_BAR_COUNT - 1)) / WAVEFORM_BAR_COUNT
       );
 
-      const activeWaveColor =
-        risk === "CLEAR" ? "#10b981" : riskInfo.color;
+      const activeWaveColor = risk === "CLEAR" ? "#10b981" : riskInfo.color;
 
       samples.forEach((level, idx) => {
         const barHeight = Math.max(2, level * (height - 8));
@@ -170,7 +271,7 @@ export default function DriverAudioHud({
         const y = (height - barHeight) / 2;
 
         ctx.fillStyle =
-          armed && isSpeaking
+          armed && speakingActive
             ? activeWaveColor
             : armed
               ? "rgba(16, 185, 129, 0.34)"
@@ -188,7 +289,7 @@ export default function DriverAudioHud({
       ctx.restore();
     };
 
-    if (!armed || !isSpeaking) {
+    if (!armed || !speakingActive) {
       drawFrame();
       window.addEventListener("resize", drawFrame);
       return () => {
@@ -208,13 +309,14 @@ export default function DriverAudioHud({
         cancelAnimationFrame(frameId);
       }
     };
-  }, [armed, isSpeaking, risk, riskInfo.color]);
+  }, [armed, speakingActive, risk, riskInfo.color, getAudioEngine]);
 
   const handleArmClick = () => {
+    const engine = getAudioEngine();
     if (!armed) {
-      audioEngineRef.current?.ensureAudioContext();
+      engine.ensureAudioContext();
     } else {
-      audioEngineRef.current?.stop();
+      engine.stop();
       setIsSpeaking(false);
     }
     onToggleArm();
@@ -222,7 +324,7 @@ export default function DriverAudioHud({
 
   const cockpitState = !armed
     ? "IDLE"
-    : isSpeaking
+    : speakingActive
       ? "SPEAKING"
       : "ARMED";
 
@@ -274,7 +376,13 @@ export default function DriverAudioHud({
           </div>
 
           <strong>{warning.headline}</strong>
-          <p>{warning.instruction}</p>
+          <p>
+            {liveVoiceMeta &&
+            liveVoiceMeta.language === language &&
+            liveVoiceMeta.risk === risk
+              ? liveVoiceMeta.text
+              : warning.instruction}
+          </p>
         </div>
 
         {/* REFINED WAVEFORM */}
@@ -335,7 +443,7 @@ export default function DriverAudioHud({
               onClick={triggerLocalVoicePreview}
               title={
                 armed
-                  ? "Play current scenario voice alert"
+                  ? "Synthesize & play live Polly voice alert"
                   : "Arm Audio HUD first to play alert"
               }
             >
