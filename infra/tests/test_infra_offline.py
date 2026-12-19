@@ -104,7 +104,7 @@ def test_template_top_level_and_parameters() -> None:
     assert "ZeroVis" in tpl["Description"]
 
     params = tpl["Parameters"]
-    assert params["AmplifyOrigin"]["Default"] == ""
+    assert params["AmplifyOrigin"]["Default"] == "*"
     assert params["MockPolly"]["Default"] == "false"
     assert set(params["MockPolly"]["AllowedValues"]) == {"true", "false"}
     assert params["LogRetentionDays"]["Default"] == 14
@@ -160,12 +160,7 @@ def test_http_api_cors_throttling_and_routes() -> None:
     assert "GET" in cors["AllowMethods"]
     assert "POST" in cors["AllowMethods"]
     assert "OPTIONS" in cors["AllowMethods"]
-    assert isinstance(cors["AllowOrigins"], _CfnTag)
-    assert cors["AllowOrigins"].tag == "If"
-    flattened = str(cors["AllowOrigins"].value)
-    assert "http://localhost:5173" in flattened
-    assert "AmplifyOrigin" in flattened
-    assert "*" in flattened
+    assert "*" in cors["AllowOrigins"]
 
     observed_routes: set[tuple[str, str]] = set()
     for res_body in resources.values():

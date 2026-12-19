@@ -10,8 +10,8 @@ Description: >
 Parameters:
   AmplifyOrigin:
     Type: String
-    Default: ""
-    Description: Optional deployed AWS Amplify HTTPS origin (e.g. https://main.xxxx.amplifyapp.com) added to HTTP API CORS.
+    Default: "*"
+    Description: Deployed AWS Amplify HTTPS origin (for reference / future origin restriction; HTTP API CORS allows all origins by default).
   MockPolly:
     Type: String
     Default: "false"
@@ -39,9 +39,6 @@ Parameters:
     MinValue: 1
     MaxValue: 1000
     Description: Burst request limit on HTTP API default stage.
-
-Conditions:
-  HasAmplifyOrigin: !Not [!Equals [!Ref AmplifyOrigin, ""]]
 
 Globals:
   Function:
@@ -73,11 +70,8 @@ Resources:
         ThrottlingRateLimit: !Ref ApiThrottleRateLimit
         ThrottlingBurstLimit: !Ref ApiThrottleBurstLimit
       CorsConfiguration:
-        AllowOrigins: !If
-          - HasAmplifyOrigin
-          - - http://localhost:5173
-            - !Ref AmplifyOrigin
-          - - '*'
+        AllowOrigins:
+          - "*"
         AllowMethods:
           - GET
           - POST
