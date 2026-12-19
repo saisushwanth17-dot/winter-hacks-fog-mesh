@@ -10,8 +10,59 @@ Description: >
 Parameters:
   AmplifyOrigin:
     Type: String
-    Default: "*"
-    Description: Deployed AWS Amplify HTTPS origin (for reference / future origin restriction; HTTP API CORS allows all origins by default).
+    Default: "http://localhost:5173"
+    Description: Deployed AWS Amplify HTTPS origin allowed by API Gateway HTTP API CORS.
+  AllowLocalhostCors:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Explicit opt-in flag to allow http://localhost:5173 alongside a non-local AmplifyOrigin during staging.
+  NotificationsEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Feature flag controlling Stage N2B proactive hazard notifications (disabled during Stage N2A).
+  ResetAuthToken:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Server-side token required via X-Reset-Token on POST /corridor/{corridorId}/reset (empty keeps reset fail-closed).
+  TelemetryIngestToken:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Optional server-side ingest token for local/mock testing (prefer TelemetryIngestTokenParameter SSM SecureString in production).
+  TelemetryIngestTokenParameter:
+    Type: String
+    Default: ""
+    Description: Optional SSM Parameter Store SecureString path (under /zerovis/auth/*) for trusted simulator ingest token.
+  ResetAuthTokenParameter:
+    Type: String
+    Default: ""
+    Description: Optional SSM Parameter Store SecureString path (under /zerovis/auth/*) for reset authorization token.
+  MockWebPush:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Set to true only for offline mock Web Push testing; false uses real Web Push transport.
+  VapidPublicKey:
+    Type: String
+    Default: ""
+    Description: Base64url VAPID public key served by GET /notifications/config (empty disables notification registration).
+  VapidPrivateKeyParameter:
+    Type: String
+    Default: "/zerovis/notifications/vapid-private-key"
+    Description: SSM Parameter Store SecureString path storing the confidential VAPID private key.
+  VapidSubject:
+    Type: String
+    Default: "mailto:impact-titans@example.com"
+    Description: "VAPID subject URI (mailto: or https://) presented to Web Push services."
   MockPolly:
     Type: String
     Default: "false"
@@ -39,6 +90,9 @@ Parameters:
     MinValue: 1
     MaxValue: 1000
     Description: Burst request limit on HTTP API default stage.
+
+Conditions:
+  UseDualCorsOrigins: !Equals [!Ref AllowLocalhostCors, "true"]
 
 Globals:
   Function:
@@ -70,11 +124,16 @@ Resources:
         ThrottlingRateLimit: !Ref ApiThrottleRateLimit
         ThrottlingBurstLimit: !Ref ApiThrottleBurstLimit
       CorsConfiguration:
-        AllowOrigins:
-          - "*"
+        AllowOrigins: !If
+          - UseDualCorsOrigins
+          - - "http://localhost:5173"
+            - !Ref AmplifyOrigin
+          - - !Ref AmplifyOrigin
         AllowMethods:
           - GET
           - POST
+          - PATCH
+          - DELETE
           - OPTIONS
         AllowHeaders:
           - Content-Type
@@ -82,6 +141,9 @@ Resources:
           - X-Amz-Date
           - X-Api-Key
           - X-Amz-Security-Token
+          - X-Reset-Token
+          - X-Telemetry-Ingest-Token
+          - X-Subscription-Token
         MaxAge: 3600
       Tags:
         Project: ZeroVis
@@ -184,6 +246,96 @@ Resources:
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}-corridor-reset
       RetentionInDays: !Ref LogRetentionDays
 
+  NotificationSubscriptionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-notification-subscription
+      RetentionInDays: !Ref LogRetentionDays
+
+  NotificationDispatcherLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-notification-dispatcher
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------------------------------------------------------------------------
+  # 3B. Notification Data Layer (Stage N2B: PushSubscriptions & DeliveryRecords)
+  # ---------------------------------------------------------------------------
+  PushSubscriptionsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: CorridorSubscribersIndex
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: ZeroVis
+        - Key: Team
+          Value: ImpactTitans
+        - Key: Component
+          Value: PushSubscriptions
+
+  NotificationDeliveryRecordsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: ZeroVis
+        - Key: Team
+          Value: ImpactTitans
+        - Key: Component
+          Value: NotificationDeliveryRecords
+
   # ---------------------------------------------------------------------------
   # 4. Member 2 Consensus, State & Reset Lambdas + Step Functions State Machine
   # ---------------------------------------------------------------------------
@@ -195,6 +347,8 @@ Resources:
       DefinitionUri: statemachine/fog_escalation.asl.json
       DefinitionSubstitutions:
         CorridorStateTableName: !Ref CorridorSegmentStateTable
+        NotificationDispatcherFunctionArn: !GetAtt NotificationDispatcherFunction.Arn
+        NotificationsEnabled: !Ref NotificationsEnabled
       Policies:
         - Version: '2012-10-17'
           Statement:
@@ -203,6 +357,11 @@ Resources:
               Action:
                 - dynamodb:UpdateItem
               Resource: !GetAtt CorridorSegmentStateTable.Arn
+            - Sid: AllowInvokeNotificationDispatcher
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !GetAtt NotificationDispatcherFunction.Arn
             - Sid: AllowCorridorEscalationMetrics
               Effect: Allow
               Action:
@@ -233,6 +392,11 @@ Resources:
           TELEMETRY_TABLE_NAME: !Ref FogTelemetryEventsTable
           SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
           STATE_MACHINE_ARN: !Ref FogEscalationStateMachine
+          NOTIFICATIONS_ENABLED: !Ref NotificationsEnabled
+          TELEMETRY_INGEST_TOKEN: !Ref TelemetryIngestToken
+          TELEMETRY_INGEST_TOKEN_PARAMETER: !Ref TelemetryIngestTokenParameter
+          ALLOWED_CORS_ORIGIN: !Ref AmplifyOrigin
+          ALLOW_LOCALHOST_CORS: !Ref AllowLocalhostCors
           PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
       Policies:
         - Version: '2012-10-17'
@@ -248,7 +412,14 @@ Resources:
               Action:
                 - dynamodb:GetItem
                 - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:ConditionCheckItem
               Resource: !GetAtt CorridorSegmentStateTable.Arn
+            - Sid: AllowOptionalTelemetrySecretRead
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/zerovis/auth/*
             - Sid: AllowStartFogEscalationWorkflow
               Effect: Allow
               Action:
@@ -276,6 +447,8 @@ Resources:
       Environment:
         Variables:
           SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
+          ALLOWED_CORS_ORIGIN: !Ref AmplifyOrigin
+          ALLOW_LOCALHOST_CORS: !Ref AllowLocalhostCors
           PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
       Policies:
         - Version: '2012-10-17'
@@ -309,6 +482,10 @@ Resources:
           TELEMETRY_TABLE_NAME: !Ref FogTelemetryEventsTable
           SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
           ALLOWED_RESET_CORRIDORS: yamuna-expressway,agra-lucknow,agra-lucknow-expressway,nh-44
+          RESET_AUTH_TOKEN: !Ref ResetAuthToken
+          RESET_AUTH_TOKEN_PARAMETER: !Ref ResetAuthTokenParameter
+          ALLOWED_CORS_ORIGIN: !Ref AmplifyOrigin
+          ALLOW_LOCALHOST_CORS: !Ref AllowLocalhostCors
           PYTHONPATH: /var/task:/var/task/consensus:/var/runtime
       Policies:
         - Version: '2012-10-17'
@@ -324,9 +501,15 @@ Resources:
               Effect: Allow
               Action:
                 - dynamodb:Query
+                - dynamodb:UpdateItem
                 - dynamodb:BatchWriteItem
                 - dynamodb:DeleteItem
               Resource: !GetAtt CorridorSegmentStateTable.Arn
+            - Sid: AllowOptionalResetSecretRead
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/zerovis/auth/*
       Events:
         CorridorResetApi:
           Type: HttpApi
@@ -369,6 +552,124 @@ Resources:
             Path: /voice/alert
             Method: POST
 
+  # ---------------------------------------------------------------------------
+  # 6. Stage N2B Proactive Hazard Notification Lambdas (Node.js 22)
+  # ---------------------------------------------------------------------------
+  NotificationSubscriptionFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: NotificationSubscriptionLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-notification-subscription
+      Description: Manages browser Web Push subscription lifecycle, ownership verification, and public config.
+      CodeUri: ../backend/notifications/
+      Handler: subscriptionHandler.lambdaHandler
+      Runtime: nodejs22.x
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          NOTIFICATIONS_ENABLED: !Ref NotificationsEnabled
+          MOCK_WEBPUSH: !Ref MockWebPush
+          PUSH_SUBSCRIPTIONS_TABLE_NAME: !Ref PushSubscriptionsTable
+          VAPID_PUBLIC_KEY: !Ref VapidPublicKey
+          VAPID_SUBJECT: !Ref VapidSubject
+          ALLOWED_CORS_ORIGIN: !Ref AmplifyOrigin
+          ALLOW_LOCALHOST_CORS: !Ref AllowLocalhostCors
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowPushSubscriptionsCrud
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt PushSubscriptionsTable.Arn
+      Events:
+        GetNotificationConfigApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /notifications/config
+            Method: GET
+        CreateNotificationSubscriptionApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /notifications/subscriptions
+            Method: POST
+        GetNotificationSubscriptionApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /notifications/subscriptions/{subscriptionId}
+            Method: GET
+        UpdateNotificationSubscriptionApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /notifications/subscriptions/{subscriptionId}
+            Method: PATCH
+        DeleteNotificationSubscriptionApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ZeroVisHttpApi
+            Path: /notifications/subscriptions/{subscriptionId}
+            Method: DELETE
+
+  NotificationDispatcherFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: NotificationDispatcherLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-notification-dispatcher
+      Description: Dispatches deduplicated, cooldown-aware Web Push hazard alerts from verified Step Functions transitions.
+      CodeUri: ../backend/notifications/
+      Handler: dispatcherHandler.lambdaHandler
+      Runtime: nodejs22.x
+      MemorySize: 256
+      Timeout: 30
+      Environment:
+        Variables:
+          NOTIFICATIONS_ENABLED: !Ref NotificationsEnabled
+          MOCK_WEBPUSH: !Ref MockWebPush
+          PUSH_SUBSCRIPTIONS_TABLE_NAME: !Ref PushSubscriptionsTable
+          NOTIFICATION_DELIVERY_RECORDS_TABLE_NAME: !Ref NotificationDeliveryRecordsTable
+          SEGMENT_TABLE_NAME: !Ref CorridorSegmentStateTable
+          VAPID_PRIVATE_KEY_PARAMETER: !Ref VapidPrivateKeyParameter
+          VAPID_PUBLIC_KEY: !Ref VapidPublicKey
+          VAPID_SUBJECT: !Ref VapidSubject
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowCorridorSubscriberQuery
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !Sub ${PushSubscriptionsTable.Arn}/index/CorridorSubscribersIndex
+            - Sid: AllowSubscriptionVerifyAndPrune
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt PushSubscriptionsTable.Arn
+            - Sid: AllowDeliveryLedgerAndCooldownWrites
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt NotificationDeliveryRecordsTable.Arn
+            - Sid: AllowAuthoritativeSegmentRead
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt CorridorSegmentStateTable.Arn
+            - Sid: AllowVapidPrivateKeyParameterRead
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/zerovis/notifications/*
+
 Outputs:
   ApiBaseUrl:
     Description: Base HTTPS URL for ZeroVis HTTP API (configure as VITE_API_BASE_URL in Amplify).
@@ -394,3 +695,15 @@ Outputs:
   VoiceAlertFunctionName:
     Description: Lambda function name for POST /voice/alert.
     Value: !Ref VoiceAlertFunction
+  PushSubscriptionsTableName:
+    Description: DynamoDB table storing Web Push subscriptions and hashed ownership tokens.
+    Value: !Ref PushSubscriptionsTable
+  NotificationDeliveryRecordsTableName:
+    Description: DynamoDB table storing delivery leases, per-subscriber status, and segment cooldowns.
+    Value: !Ref NotificationDeliveryRecordsTable
+  NotificationSubscriptionFunctionName:
+    Description: Node.js 22 Lambda function handling /notifications/config and /notifications/subscriptions.
+    Value: !Ref NotificationSubscriptionFunction
+  NotificationDispatcherFunctionName:
+    Description: Node.js 22 Lambda function invoked by Step Functions to dispatch Web Push alerts.
+    Value: !Ref NotificationDispatcherFunction
