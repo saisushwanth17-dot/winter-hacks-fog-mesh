@@ -153,6 +153,18 @@ pre,
   gap: 7px;
 }
 
+.sim-badge.badge-offline .sim-dot {
+  background: #f59e0b;
+}
+
+.sim-badge.badge-offline {
+  color: #f59e0b;
+}
+
+.sim-badge.badge-live .sim-dot {
+  background: #10b981;
+}
+
 .reset-icon {
   width: 28px;
   height: 28px;
@@ -187,14 +199,14 @@ pre,
 .mission-left,
 .mission-right {
   min-width: 0;
-  padding: 14px 20px 10px 0;
+  padding: 12px 18px 8px 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .mission-right {
-  padding: 14px 0 10px 20px;
+  padding: 12px 0 8px 18px;
   border-left: 1px solid rgba(255, 255, 255, 0.1);
 }
 
@@ -393,23 +405,21 @@ pre,
   color: #9ca3af;
 }
 
-/* Detailed Dark Asphalt Highway */
+/* Detailed Dark Asphalt Highway + HiDPI Canvas */
 .highway {
   position: relative;
   flex: 1;
-  min-height: 220px;
-  background:
-    linear-gradient(
-      180deg,
-      #090b0e 0%,
-      #12151a 10%,
-      #171a20 50%,
-      #12151a 90%,
-      #090b0e 100%
-    );
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  min-height: 205px;
+  background: #080a0e;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
   overflow: hidden;
+}
+
+.expressway-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .asphalt-texture {
@@ -1149,7 +1159,7 @@ pre,
    MODULE 02: POLESTAR / SPACEX DRIVER COCKPIT HUD
    ========================================================================== */
 .speed-hero {
-  padding: 10px 0;
+  padding: 6px 0 7px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
@@ -1171,12 +1181,13 @@ pre,
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 3px;
 }
 
 .speed-hero-value strong {
-  font: 700 clamp(54px, 6.2vh, 84px) / 0.94 "Space Grotesk", sans-serif;
+  font: 700 clamp(42px, 5.2vh, 72px) / 0.94 "Space Grotesk", sans-serif;
   letter-spacing: -0.06em;
+  font-variant-numeric: tabular-nums;
   color: #f8fafc;
   transition: color 0.25s ease;
 }
@@ -1189,14 +1200,14 @@ pre,
 .speed-track {
   height: 3px;
   background: #1c1e24;
-  margin: 8px 0 4px;
+  margin: 5px 0 3px;
   overflow: hidden;
 }
 
 .speed-track i {
   display: block;
   height: 100%;
-  transition: width 0.35s ease, background-color 0.28s ease;
+  transition: width 0.2s linear, background-color 0.28s ease;
 }
 
 .speed-ticks {
@@ -1204,13 +1215,41 @@ pre,
   justify-content: space-between;
   font: 500 8px/1 "JetBrains Mono", monospace;
   color: #71717a;
-  margin-bottom: 5px;
+  margin-bottom: 3px;
 }
 
 .speed-caption {
   display: block;
   font-size: 8px;
   color: #71717a;
+}
+
+/* Consensus & Decay Sparkline */
+.consensus-sparkline-card {
+  padding: 5px 8px 4px;
+  background: #0a0c10;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+}
+
+.sparkline-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font: 600 8.5px/1 "JetBrains Mono", monospace;
+  letter-spacing: 0.1em;
+  color: #7c808b;
+  margin-bottom: 3px;
+}
+
+.sparkline-score {
+  font-weight: 700;
+}
+
+.consensus-sparkline-svg {
+  display: block;
+  width: 100%;
+  height: 40px;
 }
 
 /* DriverAudioHud flattened inside Cockpit */
@@ -1224,7 +1263,7 @@ pre,
 .hud-screen {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 7px;
   min-width: 0;
   max-width: 100%;
 }
@@ -1317,7 +1356,7 @@ pre,
 
 /* Waveform */
 .waveform-box {
-  padding: 6px 0 8px;
+  padding: 5px 0 6px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
@@ -1329,7 +1368,7 @@ pre,
   font: 600 8.5px/1 "JetBrains Mono", monospace;
   letter-spacing: 0.11em;
   color: #7c808b;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .waveform-state.state-armed {
@@ -1342,7 +1381,7 @@ pre,
 
 .waveform-canvas {
   width: 100%;
-  height: 38px;
+  height: 30px;
   display: block;
 }
 
@@ -1350,7 +1389,7 @@ pre,
 .cockpit-controls {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .language-control {
@@ -1509,14 +1548,127 @@ pre,
   max-height: 120px;
 }
 
-.aws-strip {
+/* Live 5-Node AWS Pipeline Pulse Strip */
+.aws-pipeline-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  padding: 5px 0 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
   margin-top: auto;
-  padding-top: 8px;
+}
+
+.aws-pipe-step {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+
+.aws-pipe-node {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 3px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: #0a0c10;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, background-color 0.25s ease;
+}
+
+.aws-pipe-node.is-active.tone-emerald {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.07);
+}
+
+.aws-pipe-node.is-active.tone-amber {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.aws-pipe-node.is-active.tone-crimson {
+  border-color: rgba(239, 68, 68, 0.62);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.aws-pipe-node.is-pulsing.tone-emerald {
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.22);
+}
+
+.aws-pipe-node.is-pulsing.tone-crimson {
+  box-shadow: 0 0 9px rgba(239, 68, 68, 0.28);
+}
+
+.aws-pipe-title {
+  font: 600 7.5px/1 "JetBrains Mono", monospace;
+  letter-spacing: 0.04em;
+  color: #a1a1aa;
+  white-space: nowrap;
+}
+
+.aws-pipe-meta {
+  font: 600 7.5px/1 "JetBrains Mono", monospace;
+  color: #e4e4e7;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aws-pipe-arrow {
+  font: 500 8px/1 "JetBrains Mono", monospace;
+  color: #52525b;
+  flex-shrink: 0;
+}
+
+.aws-strip {
+  padding-top: 6px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   display: flex;
   justify-content: space-between;
-  gap: 10px;
+  gap: 5px 10px;
   flex-wrap: wrap;
+}
+
+.aws-strip.aws-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+}
+
+.aws-strip > span,
+.aws-strip .arn-chip {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.aws-strip .aws-ddb-row,
+.aws-strip .arn-chip {
+  grid-column: 1 / -1;
+}
+
+.aws-strip .arn-chip {
+  border: none;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.aws-strip .arn-chip:hover b {
+  color: #ffffff;
+  text-decoration: underline;
 }
 
 .aws-strip b {
@@ -1633,7 +1785,7 @@ pre,
 /* ==========================================================================
    VIEWPORT RESPONSIVE BREAKPOINTS (1280x720+, 768px TABLET, 390px MOBILE)
    ========================================================================== */
-@media (min-width: 1100px) and (min-height: 680px) {
+@media (min-width: 1100px) and (min-height: 560px) {
   .dashboard.zerovis-dashboard {
     height: 100vh;
     overflow: hidden;

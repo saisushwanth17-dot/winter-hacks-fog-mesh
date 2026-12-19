@@ -117,11 +117,11 @@ def test_escalation_from_patchy_fog_to_pileup_risk() -> None:
     assert patchy.recommendedSpeedKmph == 45
     assert patchy.falsePositiveSuppressed is False
 
-    # 3+ independent vehicles in severe black fog -> PILEUP_RISK
+    # 3+ independent vehicles in severe black fog (including 10s stagger) -> PILEUP_RISK
     three_cars = [
-        _make_ping("VEH-1", now_ms - 4_000, speed=12.0, prev_speed=88.0, visibility=0.10),
-        _make_ping("VEH-2", now_ms - 2_000, speed=10.0, prev_speed=85.0, visibility=0.08),
-        _make_ping("VEH-3", now_ms - 1_000, speed=14.5, prev_speed=90.0, visibility=0.12),
+        _make_ping("VEH-1", now_ms - 10_000, speed=12.0, prev_speed=80.0, visibility=0.10),
+        _make_ping("VEH-2", now_ms - 6_000, speed=10.0, prev_speed=85.0, visibility=0.08),
+        _make_ping("VEH-3", now_ms - 2_000, speed=12.0, prev_speed=90.0, visibility=0.10),
     ]
     pileup = evaluate_segment_consensus(three_cars, now_ms=now_ms)
     assert pileup.activeVehiclesInSegment == 3
@@ -210,25 +210,57 @@ def test_fastapi_end_to_end_lifecycle() -> None:
     assert len(state_data["segments"]) == 1
     assert state_data["segments"][0]["state"] == STATE_PILEUP_RISK
 
-    # 4. POST /voice/alert returns valid Base64 MP3
-    voice_resp = client.post(
-        "/voice/alert",
-        json={
-            "corridorId": corridor_id,
-            "geohash": d3["geohash"],
-            "state": STATE_PILEUP_RISK,
-            "language": "hi-IN",
-            "distanceMeters": 400,
-            "recommendedSpeedKmph": 25,
-        },
-    )
-    assert voice_resp.status_code == 200
-    v_data = voice_resp.json()
-    assert v_data["voiceId"] == "Kajal"
-    assert v_data["mimeType"] == "audio/mpeg"
-    assert len(v_data["audioBase64"]) > 0
+    # 4. POST /voice/alert returns valid Base64 MP3 via polly_service
+    with patch.dict("os.environ", {"MOCK_POLLY": "true"}):
+        voice_resp = client.post(
+            "/voice/alert",
+            json={
+                "corridorId": corridor_id,
+                "geohash": d3["geohash"],
+                "state": STATE_PILEUP_RISK,
+                "language": "hi-IN",
+                "distanceMeters": 400,
+                "recommendedSpeedKmph": 25,
+            },
+        )
+        assert voice_resp.status_code == 200
+        v_data = voice_resp.json()
+        assert v_data["voiceId"] == "Kajal"
+        assert v_data["mimeType"] == "audio/mpeg"
+        assert len(v_data["audioBase64"]) > 0
+        assert "400" in v_data["alertText"]
 
-    # 5. POST /corridor/{corridorId}/reset clears everything
+        clear_voice = client.post(
+            "/voice/alert",
+            json={
+                "corridorId": corridor_id,
+                "geohash": d3["geohash"],
+                "state": STATE_CLEAR,
+                "language": "en-IN",
+                "distanceMeters": 500,
+                "recommendedSpeedKmph": 80,
+            },
+        )
+        assert clear_voice.status_code == 200
+        assert "All clear" in clear_voice.json()["alertText"]
+
+        bad_speed_voice = client.post(
+            "/voice/alert",
+            json={
+                "corridorId": corridor_id,
+                "geohash": d3["geohash"],
+                "state": STATE_PILEUP_RISK,
+                "language": "hi-IN",
+                "distanceMeters": 400,
+                "recommendedSpeedKmph": 0,
+            },
+        )
+        assert bad_speed_voice.status_code == 422
+
+    # 5. Disallowed corridor reset returns 403; allowed corridor clears everything
+    forbidden_reset = client.post("/corridor/unknown-corridor/reset")
+    assert forbidden_reset.status_code == 403
+
     reset_resp = client.post(f"/corridor/{corridor_id}/reset")
     assert reset_resp.status_code == 200
     assert reset_resp.json()["reset"] is True
@@ -277,9 +309,14 @@ def test_lambda_handlers_with_mocked_aws(monkeypatch) -> None:
     seg_table.get_item.side_effect = lambda Key: {
         "Item": segment_items.get((Key["PK"], Key["SK"]))
     }
-    seg_table.put_item.side_effect = lambda Item: segment_items.__setitem__(
-        (Item["PK"], Item["SK"]), Item
-    )
+
+    def _seg_put_item(**kwargs):
+        item = kwargs["Item"]
+        assert "ConditionExpression" in kwargs
+        assert "attribute_not_exists(lastUpdatedMs)" in kwargs["ConditionExpression"]
+        segment_items[(item["PK"], item["SK"])] = item
+
+    seg_table.put_item.side_effect = _seg_put_item
     seg_table.query.side_effect = lambda **kwargs: {"Items": list(segment_items.values())}
 
     fake_ddb = MagicMock()
@@ -358,4 +395,49 @@ def test_lambda_handlers_with_mocked_aws(monkeypatch) -> None:
         )
         assert bad_resp["statusCode"] == 400
         assert bad_resp["headers"]["Access-Control-Allow-Origin"] == "*"
+
+        # Stale conditional write failure is handled gracefully without 500
+        class ConditionalCheckFailedException(Exception):
+            pass
+
+        seg_table.put_item.side_effect = ConditionalCheckFailedException("stale")
+        stale_resp = lambda_mod.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "POST"}},
+                "rawPath": "/telemetry",
+                "body": json.dumps(
+                    _make_ping("VEH-3", now_ms, speed=10.0, prev_speed=90.0, visibility=0.05)
+                ),
+            },
+            None,
+        )
+        assert stale_resp["statusCode"] == 200
+        assert json.loads(stale_resp["body"])["stateChanged"] is False
+        seg_table.put_item.side_effect = _seg_put_item
+
+        # Reset allowlist: unknown -> 403, yamuna-expressway -> 200
+        forb_resp = lambda_mod.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "POST"}},
+                "rawPath": "/corridor/evil-corridor/reset",
+                "pathParameters": {"corridorId": "evil-corridor"},
+            },
+            None,
+        )
+        assert forb_resp["statusCode"] == 403
+        assert forb_resp["headers"]["Access-Control-Allow-Origin"] == "*"
+
+        # Internal 500 errors are sanitized (never leak raw exception text)
+        seg_table.query.side_effect = RuntimeError("secret-table-arn-leak")
+        err_resp = lambda_mod.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "GET"}},
+                "rawPath": "/corridor/yamuna-expressway/state",
+                "pathParameters": {"corridorId": "yamuna-expressway"},
+            },
+            None,
+        )
+        assert err_resp["statusCode"] == 500
+        assert "secret-table-arn-leak" not in err_resp["body"]
+        assert json.loads(err_resp["body"])["error"] == "Internal server error"
 

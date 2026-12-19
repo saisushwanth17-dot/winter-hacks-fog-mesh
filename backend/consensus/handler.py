@@ -65,6 +65,32 @@ CORS_HEADERS: Final[dict[str, str]] = {
     "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
 }
 
+DEFAULT_ALLOWED_RESET_CORRIDORS: Final[frozenset[str]] = frozenset(
+    {
+        "yamuna-expressway",
+        "agra-lucknow",
+        "agra-lucknow-expressway",
+        "nh-44",
+    }
+)
+
+
+def _get_allowed_reset_corridors() -> frozenset[str]:
+    raw = os.environ.get("ALLOWED_RESET_CORRIDORS", "").strip()
+    if not raw:
+        return DEFAULT_ALLOWED_RESET_CORRIDORS
+    parsed = frozenset(c.strip() for c in raw.split(",") if c.strip())
+    return parsed or DEFAULT_ALLOWED_RESET_CORRIDORS
+
+
+def _is_conditional_check_failed(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = response.get("Error", {}).get("Code")
+        if code == "ConditionalCheckFailedException":
+            return True
+    return type(exc).__name__ == "ConditionalCheckFailedException"
+
 _dynamodb_resource: Any = None
 _sfn_client: Any = None
 
@@ -261,26 +287,42 @@ def telemetry_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             execution_arn = sfn_resp.get("executionArn")
             last_exec_arn = execution_arn
 
-        segment_table.put_item(
-            Item=_to_ddb_value(
+        stale_write_skipped = False
+        try:
+            segment_table.put_item(
+                Item=_to_ddb_value(
+                    {
+                        "PK": pk_segment,
+                        "SK": sk_segment,
+                        "corridorId": req.corridorId,
+                        "geohash": geohash,
+                        "kmMarker": km_marker,
+                        "centerLat": center["lat"],
+                        "centerLon": center["lon"],
+                        "state": consensus.segmentState,
+                        "consensusScore": consensus.consensusScore,
+                        "activeVehicleCount": consensus.activeVehiclesInSegment,
+                        "avgSpeedKmph": consensus.avgSpeedKmph,
+                        "recommendedSpeedKmph": consensus.recommendedSpeedKmph,
+                        "lastUpdatedMs": now_ms,
+                        "lastExecutionArn": last_exec_arn,
+                    }
+                ),
+                ConditionExpression="attribute_not_exists(lastUpdatedMs) OR lastUpdatedMs <= :ts",
+                ExpressionAttributeValues={":ts": _to_ddb_value(now_ms)},
+            )
+        except Exception as exc:
+            if not _is_conditional_check_failed(exc):
+                raise
+            stale_write_skipped = True
+            _emit_log(
                 {
-                    "PK": pk_segment,
-                    "SK": sk_segment,
+                    "event": "stale_segment_write_skipped",
                     "corridorId": req.corridorId,
                     "geohash": geohash,
-                    "kmMarker": km_marker,
-                    "centerLat": center["lat"],
-                    "centerLon": center["lon"],
-                    "state": consensus.segmentState,
-                    "consensusScore": consensus.consensusScore,
-                    "activeVehicleCount": consensus.activeVehiclesInSegment,
-                    "avgSpeedKmph": consensus.avgSpeedKmph,
-                    "recommendedSpeedKmph": consensus.recommendedSpeedKmph,
-                    "lastUpdatedMs": now_ms,
-                    "lastExecutionArn": last_exec_arn,
+                    "timestampMs": now_ms,
                 }
             )
-        )
 
         latency_ms = max(1, int((time.perf_counter_ns() - start_ns) // 1_000_000))
         response = TelemetryResponse(
@@ -289,7 +331,7 @@ def telemetry_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             corridorId=req.corridorId,
             segmentState=consensus.segmentState,
             previousState=previous_state,
-            stateChanged=state_changed,
+            stateChanged=state_changed and not stale_write_skipped,
             consensusScore=consensus.consensusScore,
             activeVehiclesInSegment=consensus.activeVehiclesInSegment,
             falsePositiveSuppressed=consensus.falsePositiveSuppressed,
@@ -309,13 +351,14 @@ def telemetry_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 "activeVehicles": consensus.activeVehiclesInSegment,
                 "falsePositiveSuppressed": consensus.falsePositiveSuppressed,
                 "stateChanged": state_changed,
+                "staleWriteSkipped": stale_write_skipped,
                 "latencyMs": latency_ms,
             }
         )
         return _json_response(200, response.to_dict())
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed to process telemetry")
-        return _json_response(500, {"error": f"Internal server error: {exc}"})
+        return _json_response(500, {"error": "Internal server error"})
 
 
 def get_state_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -380,9 +423,9 @@ def get_state_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             segments=segments,
         )
         return _json_response(200, resp.to_dict())
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed to fetch corridor state")
-        return _json_response(500, {"error": f"Internal server error: {exc}"})
+        return _json_response(500, {"error": "Internal server error"})
 
 
 def reset_corridor_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -394,6 +437,17 @@ def reset_corridor_handler(event: dict[str, Any], context: Any) -> dict[str, Any
         corridor_id = _extract_corridor_id(event)
     except ValueError as exc:
         return _json_response(400, {"error": str(exc)})
+
+    if corridor_id not in _get_allowed_reset_corridors():
+        _emit_log(
+            {
+                "event": "reset_corridor_forbidden",
+                "corridorId": corridor_id,
+            }
+        )
+        return _json_response(
+            403, {"error": f"Reset is not permitted for corridor '{corridor_id}'."}
+        )
 
     try:
         from boto3.dynamodb.conditions import Key
@@ -440,9 +494,9 @@ def reset_corridor_handler(event: dict[str, Any], context: Any) -> dict[str, Any
             }
         )
         return _json_response(200, resp.to_dict())
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed to reset corridor")
-        return _json_response(500, {"error": f"Internal server error: {exc}"})
+        return _json_response(500, {"error": "Internal server error"})
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:

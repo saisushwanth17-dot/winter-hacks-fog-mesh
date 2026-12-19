@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-import base64
+import os
 import time
 import uuid
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from fastapi import FastAPI
+import boto3
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from backend.consensus.decay import evaluate_segment_consensus
 from backend.consensus.geohash import decode_center, encode, estimate_km_marker
+from backend.consensus.handler import _get_allowed_reset_corridors
 from backend.shared.constants import (
     CORRIDOR_NAMES,
-    RECOMMENDED_SPEED_BY_STATE,
     STATE_CLEAR,
-    STATE_PILEUP_RISK,
     STATE_SEVERITY_RANK,
 )
 from backend.shared.models import (
@@ -26,12 +26,20 @@ from backend.shared.models import (
     GeoPoint,
     ResetCorridorResponse,
     TelemetryResponse,
-    VoiceAlertResponse,
 )
+from backend.voice.polly_service import synthesize_voice_alert
 
-# Valid minimal silent MP3 frame (MPEG-1 Layer 3, 128 kbps, 44.1 kHz, 417 bytes)
-_MOCK_MP3_BYTES = b"\xff\xfb\x90\x00" + (b"\x00" * 413)
-_MOCK_AUDIO_BASE64 = base64.b64encode(_MOCK_MP3_BYTES).decode("ascii")
+
+def _ensure_local_polly_mode() -> None:
+    """Default to MOCK_POLLY=true only when no AWS credentials are configured."""
+    if "MOCK_POLLY" in os.environ:
+        return
+    try:
+        creds = boto3.Session().get_credentials()
+        if creds is None:
+            os.environ["MOCK_POLLY"] = "true"
+    except Exception:
+        os.environ["MOCK_POLLY"] = "true"
 
 
 class TelemetryBody(BaseModel):
@@ -48,10 +56,10 @@ class TelemetryBody(BaseModel):
 class VoiceAlertBody(BaseModel):
     corridorId: str = Field(..., min_length=1)
     geohash: str = Field(..., min_length=1)
-    state: str = Field(..., min_length=1)
-    language: str = Field(default="hi-IN")
-    distanceMeters: int = Field(default=400, ge=0)
-    recommendedSpeedKmph: int = Field(default=25, ge=0)
+    state: Literal["CLEAR", "PATCHY_FOG", "PILEUP_RISK"]
+    language: Literal["hi-IN", "en-IN"] = "hi-IN"
+    distanceMeters: float = Field(default=400, ge=0)
+    recommendedSpeedKmph: float = Field(default=25, gt=0, le=250)
 
 
 class InMemoryStore:
@@ -206,6 +214,11 @@ def get_corridor_state(corridorId: str) -> dict[str, Any]:
 
 @app.post("/corridor/{corridorId}/reset")
 def reset_corridor(corridorId: str) -> dict[str, Any]:
+    if corridorId not in _get_allowed_reset_corridors():
+        raise HTTPException(
+            status_code=403,
+            detail=f"Reset is not permitted for corridor '{corridorId}'.",
+        )
     deleted_tel, deleted_seg = store.reset(corridorId)
     return ResetCorridorResponse(
         reset=True,
@@ -217,44 +230,18 @@ def reset_corridor(corridorId: str) -> dict[str, Any]:
 
 @app.post("/voice/alert")
 def post_voice_alert(payload: VoiceAlertBody) -> dict[str, Any]:
-    start_ns = time.perf_counter_ns()
-    safe_speed = payload.recommendedSpeedKmph or RECOMMENDED_SPEED_BY_STATE.get(
-        payload.state, 45
-    )
-
-    if payload.language == "en-IN":
-        if payload.state == STATE_PILEUP_RISK:
-            alert_text = (
-                f"Warning! Dense black fog and pile-up risk {payload.distanceMeters} "
-                f"meters ahead. Slow to {safe_speed} and turn on hazard lights."
-            )
-        else:
-            alert_text = (
-                f"Caution! Patchy fog {payload.distanceMeters} meters ahead. "
-                f"Reduce speed to {safe_speed} kilometers per hour."
-            )
-    else:
-        if payload.state == STATE_PILEUP_RISK:
-            alert_text = (
-                f"Chetavni! Aage {payload.distanceMeters} meter mein ghana kohra aur "
-                f"pile-up khatra hai. Raftar {safe_speed} karein aur hazard light jalayein."
-            )
-        else:
-            alert_text = (
-                f"Savdhan! Aage {payload.distanceMeters} meter mein halka kohra hai. "
-                f"Raftar {safe_speed} karein."
-            )
-
-    latency_ms = max(1, int((time.perf_counter_ns() - start_ns) // 1_000_000))
-    return VoiceAlertResponse(
-        language=payload.language,
-        voiceId="Kajal",
-        alertText=alert_text,
-        audioBase64=_MOCK_AUDIO_BASE64,
-        mimeType="audio/mpeg",
-        cached=False,
-        latencyMs=latency_ms,
-    ).to_dict()
+    _ensure_local_polly_mode()
+    try:
+        return synthesize_voice_alert(
+            corridor_id=payload.corridorId,
+            geohash=payload.geohash,
+            state=payload.state,
+            language=payload.language,
+            distance_meters=payload.distanceMeters,
+            recommended_speed_kmph=payload.recommendedSpeedKmph,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 if __name__ == "__main__":

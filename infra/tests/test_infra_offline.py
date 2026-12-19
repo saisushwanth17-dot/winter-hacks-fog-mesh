@@ -165,6 +165,7 @@ def test_http_api_cors_throttling_and_routes() -> None:
     flattened = str(cors["AllowOrigins"].value)
     assert "http://localhost:5173" in flattened
     assert "AmplifyOrigin" in flattened
+    assert "*" in flattened
 
     observed_routes: set[tuple[str, str]] = set()
     for res_body in resources.values():
@@ -174,12 +175,12 @@ def test_http_api_cors_throttling_and_routes() -> None:
                 method = ev_props.get("Method", "").upper()
                 path = ev_props.get("Path", "")
                 assert method != "OPTIONS"
-                assert "/reset" not in path
                 observed_routes.add((method, path))
 
     assert observed_routes == {
         ("POST", "/telemetry"),
         ("GET", "/corridor/{corridorId}/state"),
+        ("POST", "/corridor/{corridorId}/reset"),
         ("POST", "/voice/alert"),
     }
 
@@ -200,9 +201,10 @@ def test_consensus_and_state_lambdas_packaging_env_iam_and_logs() -> None:
     assert t_env["TELEMETRY_TABLE_NAME"].value == "FogTelemetryEventsTable"
     assert isinstance(t_env["SEGMENT_TABLE_NAME"], _CfnTag)
     assert t_env["SEGMENT_TABLE_NAME"].value == "CorridorSegmentStateTable"
+    assert isinstance(t_env["STATE_MACHINE_ARN"], _CfnTag)
+    assert t_env["STATE_MACHINE_ARN"].value == "FogEscalationStateMachine"
     assert "/var/task/consensus" in t_env["PYTHONPATH"]
     assert "/var/runtime" in t_env["PYTHONPATH"]
-    assert "STATE_MACHINE_ARN" not in t_env
     assert not (RESERVED_LAMBDA_ENV_VARS & set(t_env.keys()))
 
     # Verify handler entrypoint exists inside CodeUri
@@ -212,16 +214,22 @@ def test_consensus_and_state_lambdas_packaging_env_iam_and_logs() -> None:
     handler_src = handler_mod.read_text(encoding="utf-8")
     assert "def telemetry_handler(" in handler_src
     assert "def get_state_handler(" in handler_src
+    assert "def reset_corridor_handler(" in handler_src
     assert (backend_dir / "shared" / "constants.py").is_file()
     assert (backend_dir / "shared" / "models.py").is_file()
 
-    # Telemetry IAM scoped strictly to the two tables (no StartExecution or wildcard *)
+    # Telemetry IAM scoped strictly to the two tables + StartExecution on state machine
     t_stmts = t_props["Policies"][0]["Statement"]
     t_actions = {act for s in t_stmts for act in s["Action"]}
-    assert t_actions == {"dynamodb:PutItem", "dynamodb:Query", "dynamodb:GetItem"}
+    assert t_actions == {
+        "dynamodb:PutItem",
+        "dynamodb:Query",
+        "dynamodb:GetItem",
+        "states:StartExecution",
+    }
     for s in t_stmts:
         assert s["Effect"] == "Allow"
-        assert isinstance(s["Resource"], _CfnTag) and s["Resource"].tag == "GetAtt"
+        assert isinstance(s["Resource"], _CfnTag) and s["Resource"].tag in {"GetAtt", "Ref"}
 
     # CorridorStateFunction
     st = resources["CorridorStateFunction"]
@@ -239,6 +247,17 @@ def test_consensus_and_state_lambdas_packaging_env_iam_and_logs() -> None:
     assert s_stmts[0]["Action"] == ["dynamodb:Query"]
     assert s_stmts[0]["Resource"].value == "CorridorSegmentStateTable.Arn"
 
+    # CorridorResetFunction
+    rst = resources["CorridorResetFunction"]
+    assert rst["Type"] == "AWS::Serverless::Function"
+    r_props = rst["Properties"]
+    assert r_props["CodeUri"] == "../backend/"
+    assert r_props["Handler"] == "consensus.handler.reset_corridor_handler"
+    r_env = r_props["Environment"]["Variables"]
+    assert "ALLOWED_RESET_CORRIDORS" in r_env
+    r_actions = {act for s in r_props["Policies"][0]["Statement"] for act in s["Action"]}
+    assert {"dynamodb:Query", "dynamodb:BatchWriteItem", "dynamodb:DeleteItem"}.issubset(r_actions)
+
     # Log group name consistency
     assert resources["TelemetryLogGroup"]["Properties"]["LogGroupName"].value == "/aws/lambda/${AWS::StackName}-telemetry"
     assert t_props["FunctionName"].value == "${AWS::StackName}-telemetry"
@@ -246,6 +265,9 @@ def test_consensus_and_state_lambdas_packaging_env_iam_and_logs() -> None:
     assert resources["CorridorStateLogGroup"]["Properties"]["LogGroupName"].value == "/aws/lambda/${AWS::StackName}-corridor-state"
     assert s_props["FunctionName"].value == "${AWS::StackName}-corridor-state"
     assert "CorridorStateLogGroup" in st.get("DependsOn", [])
+    assert resources["CorridorResetLogGroup"]["Properties"]["LogGroupName"].value == "/aws/lambda/${AWS::StackName}-corridor-reset"
+    assert r_props["FunctionName"].value == "${AWS::StackName}-corridor-reset"
+    assert "CorridorResetLogGroup" in rst.get("DependsOn", [])
 
 
 def test_voice_lambda_packaging_handler_iam_and_log_consistency() -> None:
@@ -327,10 +349,12 @@ def test_no_circular_dependencies_and_valid_outputs() -> None:
     outputs = tpl["Outputs"]
     for req_out in (
         "ApiBaseUrl",
+        "StateMachineArn",
         "FogTelemetryEventsTableName",
         "CorridorSegmentStateTableName",
         "TelemetryFunctionName",
         "CorridorStateFunctionName",
+        "CorridorResetFunctionName",
         "VoiceAlertFunctionName",
     ):
         assert req_out in outputs
@@ -339,10 +363,11 @@ def test_no_circular_dependencies_and_valid_outputs() -> None:
         out_refs = _collect_refs(out_body) - params
         assert out_refs.issubset(set(resources.keys())), f"Output {out_name} references missing resource"
 
-    # Unsafe reset & state machine remain excluded until M2 fixes blockers
-    assert "FogEscalationStateMachine" not in resources
-    assert "StateMachineArn" not in outputs
-    assert "CorridorResetFunction" not in resources
+    assert "FogEscalationStateMachine" in resources
+    sm_props = resources["FogEscalationStateMachine"]["Properties"]
+    assert sm_props["Type"] == "STANDARD"
+    assert sm_props["DefinitionUri"] == "statemachine/fog_escalation.asl.json"
+    assert "CorridorResetFunction" in resources
 
 
 def test_asl_structure_transitions_and_error_handling() -> None:
