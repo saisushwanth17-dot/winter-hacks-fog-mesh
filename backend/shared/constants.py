@@ -61,3 +61,26 @@ CORRIDOR_ORIGINS: Final[dict[str, tuple[float, float]]] = {
 # DynamoDB Defaults
 DEFAULT_TELEMETRY_TABLE: Final[str] = "FogTelemetryEvents"
 DEFAULT_SEGMENT_TABLE: Final[str] = "CorridorSegmentState"
+
+# Lifecycle, Validation, and Authoritative Event Constants (Stage N2A)
+LIFECYCLE_SK: Final[str] = "META#LIFECYCLE"
+LIFECYCLE_SK_PREFIX: Final[str] = "META#"
+HAZARD_EVENT_SCHEMA_VERSION: Final[str] = "1.0"
+HAZARD_EVENT_TYPE: Final[str] = "HAZARD_STATE_CHANGED"
+EVENT_LIFETIME_SEC: Final[int] = WINDOW_SEC
+MAX_TELEMETRY_BODY_BYTES: Final[int] = 16384
+MAX_FUTURE_SKEW_MS: Final[int] = 60_000
+MAX_TELEMETRY_AGE_MS: Final[int] = 3_600_000
+MAX_SPEED_KMPH: Final[float] = 300.0
+CORRIDOR_ID_PATTERN: Final[str] = r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$"
+VEHICLE_ID_PATTERN: Final[str] = r"^[A-Za-z0-9._:-]{1,64}$"
+GEOHASH_PATTERN: Final[str] = r"^[0-9b-hjkmnp-z]{6}$"
+NOTIFICATION_ELIGIBLE_STATES: Final[frozenset[str]] = frozenset(
+    {STATE_PATCHY_FOG, STATE_PILEUP_RISK}
+)
+TRUST_TIER_PUBLIC: Final[str] = "PUBLIC_DEMO"
+TRUST_TIER_SIMULATOR: Final[str] = "TRUSTED_SIMULATOR"
+VALID_TRUST_TIERS: Final[tuple[str, ...]] = (
+    TRUST_TIER_PUBLIC,
+    TRUST_TIER_SIMULATOR,
+)
