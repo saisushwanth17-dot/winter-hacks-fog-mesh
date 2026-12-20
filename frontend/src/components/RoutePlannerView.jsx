@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { CORRIDOR_CATALOG, getRegionalDestinations } from "../data/corridorRoutes";
+import { useScrollReveal } from "../hooks/useScrollReveal";
 import { FREIGHT_DESTINATIONS, searchPlaces } from "../services/routingAndMapService";
 
 const TYPE_ICONS = {
@@ -28,6 +29,8 @@ export default function RoutePlannerView({
 }) {
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
+  const [corridorsRef, corridorsVisible] = useScrollReveal();
+  const [stopsRef, stopsVisible] = useScrollReveal();
 
   const activeCorridor =
     CORRIDOR_CATALOG[corridorId] || CORRIDOR_CATALOG["yamuna-expressway"];
@@ -76,7 +79,7 @@ export default function RoutePlannerView({
           : `Heavy Congestion (~${avgTrafficSpeedKmph} km/h avg)`;
 
   return (
-    <div className="route-view">
+    <div className="route-view view-enter">
       <div className="route-search-box">
         <span aria-hidden="true">⌕</span>
         <input
@@ -141,7 +144,11 @@ export default function RoutePlannerView({
       </section>
 
       {/* Dynamic Nearby / Searched Highway Destinations */}
-      <section className="route-section">
+      <section
+        ref={corridorsRef}
+        data-reveal={corridorsVisible ? "visible" : "hidden"}
+        className="route-section"
+      >
         <div className="route-section-head">
           <h3>{query.trim().length >= 2 ? "Search Results" : "Select Fog Corridor"}</h3>
           <span>{searchResults.length} routes</span>
@@ -176,7 +183,11 @@ export default function RoutePlannerView({
       </section>
 
       {/* Live Safe Stops Along Active Route */}
-      <section className="route-section">
+      <section
+        ref={stopsRef}
+        data-reveal={stopsVisible ? "visible" : "hidden"}
+        className="route-section"
+      >
         <div className="route-section-head">
           <h3>Safe Truck Lay-bys &amp; Toll Plazas</h3>
           <span>

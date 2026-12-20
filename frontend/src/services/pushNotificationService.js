@@ -1,8 +1,12 @@
 /**
- * ZeroVis Browser Web Push Subscription, Reconciliation, Renewal & Capability Service.
+ * ZeroVis Browser Notification & Remote Web Push Service.
+ * Separates:
+ *   A. Local browser notifications (no backend or VAPID required)
+ *   B. Remote Web Push subscriptions (requires backend API, VAPID keys & DynamoDB)
  */
 
 import {
+  NOTIFICATION_API_BASE_URL,
   createSubscription,
   deleteSubscription,
   getNotificationConfig,
@@ -40,6 +44,13 @@ export const SUPPORTED_SEVERITIES = [
 
 export const RENEWAL_THRESHOLD_MS = 24 * 60 * 60 * 1000;
 
+export const REMOTE_PUSH_REQUIREMENTS = Object.freeze([
+  "Notification API endpoint serving GET /notifications/config and /notifications/subscriptions* (set VITE_NOTIFICATION_API_BASE_URL or deploy AWS API Gateway; the local FastAPI dev server does not include these Node.js Lambda routes).",
+  "Server flag NOTIFICATIONS_ENABLED=true.",
+  "65-byte base64url VAPID_PUBLIC_KEY served by /notifications/config, matching SSM VAPID_PRIVATE_KEY_PARAMETER and VAPID_SUBJECT on the dispatcher Lambda.",
+  "Server-side PushSubscriptions and NotificationDeliveryRecords DynamoDB tables for subscription storage and delivery.",
+]);
+
 export const NOTIFICATION_STATES = Object.freeze({
   SUPPORTED: "SUPPORTED",
   UNSUPPORTED_BROWSER: "UNSUPPORTED_BROWSER",
@@ -49,6 +60,7 @@ export const NOTIFICATION_STATES = Object.freeze({
   PERMISSION_NOT_REQUESTED: "PERMISSION_NOT_REQUESTED",
   PERMISSION_GRANTED: "PERMISSION_GRANTED",
   PERMISSION_DENIED: "PERMISSION_DENIED",
+  BACKEND_NOT_CONFIGURED: "BACKEND_NOT_CONFIGURED",
   BACKEND_DISABLED: "BACKEND_DISABLED",
   SUBSCRIPTION_ACTIVE: "SUBSCRIPTION_ACTIVE",
   SUBSCRIPTION_EXPIRED: "SUBSCRIPTION_EXPIRED",
@@ -144,6 +156,29 @@ export function detectNotificationCapabilities(options = {}) {
   const standalone = isStandalonePwa(win, nav);
   const online = nav && typeof nav.onLine === "boolean" ? nav.onLine : true;
 
+  // A. Local browser notification capability (no backend or PushManager required)
+  let localStatus = NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED;
+  let localReason = "";
+  if (!secureContext) {
+    localStatus = NOTIFICATION_STATES.INSECURE_CONTEXT;
+    localReason = "HTTPS (or localhost) is required for browser notifications.";
+  } else if (!hasNotification) {
+    localStatus = NOTIFICATION_STATES.UNSUPPORTED_BROWSER;
+    localReason = "This browser does not expose the Notification API.";
+  } else if (permission === "denied") {
+    localStatus = NOTIFICATION_STATES.PERMISSION_DENIED;
+    localReason = "Notifications are blocked in your browser site settings.";
+  } else if (permission === "granted") {
+    localStatus = NOTIFICATION_STATES.PERMISSION_GRANTED;
+    localReason = "Browser permission granted for local alerts on this device.";
+  } else {
+    localStatus = NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED;
+    localReason = "Permission not requested yet. Click Enable Notifications to allow local alerts.";
+  }
+
+  const localSupported = secureContext && hasNotification;
+
+  // B. Remote Web Push capability (requires Service Worker + PushManager + HTTPS)
   let status = NOTIFICATION_STATES.SUPPORTED;
   let reason = "";
 
@@ -161,7 +196,7 @@ export function detectNotificationCapabilities(options = {}) {
     reason = "Notifications are blocked in your browser site settings.";
   } else if (!online) {
     status = NOTIFICATION_STATES.OFFLINE;
-    reason = "Device is offline; subscription changes require network connectivity.";
+    reason = "Device is offline; remote push subscription changes require connectivity.";
   }
 
   return {
@@ -173,11 +208,91 @@ export function detectNotificationCapabilities(options = {}) {
     ios,
     standalone,
     online,
+    localSupported,
+    localStatus,
+    localReason,
     supported:
       secureContext && hasServiceWorker && hasPushManager && hasNotification && (!ios || standalone),
     status,
     reason,
   };
+}
+
+function buildLocalSummary(cap, swDiag) {
+  let swStatusLabel = "Not supported in this browser";
+  if (!cap.secureContext) {
+    swStatusLabel = "Requires HTTPS or localhost";
+  } else if (cap.hasServiceWorker) {
+    if (swDiag?.registered) {
+      swStatusLabel = `Registered (${swDiag.scope || "/"})`;
+    } else if (swDiag?.reason === "DEV_HMR_PROTECTED") {
+      swStatusLabel = "Not registered yet (registers on enable)";
+    } else if (swDiag?.reason === "REGISTRATION_FAILED") {
+      swStatusLabel = `Failed: ${swDiag.error || "Registration error"}`;
+    } else {
+      swStatusLabel = "Not registered yet";
+    }
+  }
+
+  return {
+    supported: cap.localSupported,
+    permission: cap.permission,
+    status: cap.localStatus,
+    message: cap.localReason,
+    secureContext: cap.secureContext,
+    swRegistered: Boolean(swDiag?.registered),
+    swReason: swDiag?.reason || null,
+    swError: swDiag?.error || null,
+    swStatusLabel,
+  };
+}
+
+function describeConfigError(err, cap, apiBaseUrl) {
+  if (!cap.online) {
+    return {
+      status: NOTIFICATION_STATES.OFFLINE,
+      configured: false,
+      enabled: false,
+      message: "Device is offline — remote push sync paused. Local browser alerts remain available.",
+    };
+  }
+  const httpStatus = err && typeof err.status === "number" ? err.status : null;
+  if (httpStatus === 404 || httpStatus === 405) {
+    return {
+      status: NOTIFICATION_STATES.BACKEND_NOT_CONFIGURED,
+      configured: false,
+      enabled: false,
+      message: `Remote push endpoint (/notifications/config) returned HTTP ${httpStatus} on ${apiBaseUrl}. Backend push infrastructure is not configured on this server.`,
+    };
+  }
+  const detail = err && err.message ? err.message : "Network error";
+  return {
+    status: NOTIFICATION_STATES.TEMPORARY_ERROR,
+    configured: false,
+    enabled: false,
+    message: `Remote push service at ${apiBaseUrl} could not be reached (${detail}). Local browser alerts are unaffected.`,
+  };
+}
+
+async function waitForServiceWorkerReady(nav, reg, timeoutMs = 2500) {
+  if (reg && reg.active) return reg;
+  if (!nav?.serviceWorker?.ready) return reg;
+  let timer = null;
+  try {
+    const readyReg = await Promise.race([
+      nav.serviceWorker.ready,
+      new Promise((resolve) => {
+        timer = globalThis.setTimeout(() => resolve(reg), timeoutMs);
+      }),
+    ]);
+    return readyReg || reg;
+  } catch {
+    return reg;
+  } finally {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+    }
+  }
 }
 
 export function needsSubscriptionRenewal(meta, nowMs = Date.now()) {
@@ -194,31 +309,78 @@ export async function reconcileNotificationState(options = {}) {
   };
   const storage = options.storage;
   const nowMs = typeof options.nowMs === "number" ? options.nowMs : Date.now();
+  const apiBaseUrl = options.apiBaseUrl || NOTIFICATION_API_BASE_URL;
   const cap = detectNotificationCapabilities(options);
   const meta = readSubscriptionMeta(storage);
+
+  // Inspect / reuse service worker independently of remote push backend status
+  let swDiag = options.swResult || null;
+  if (!swDiag && cap.secureContext && cap.hasServiceWorker) {
+    swDiag = await registerZeroVisServiceWorker(options);
+  }
+  const local = buildLocalSummary(cap, swDiag);
 
   let backendConfig = null;
   try {
     backendConfig = await api.getNotificationConfig();
-  } catch {
+  } catch (err) {
+    const remoteFailure = describeConfigError(err, cap, apiBaseUrl);
     return {
       capabilities: cap,
       backendConfig: null,
       meta,
-      status: cap.online ? NOTIFICATION_STATES.TEMPORARY_ERROR : NOTIFICATION_STATES.OFFLINE,
-      message: cap.online
-        ? "Notification service is temporarily unreachable."
-        : "Offline — live notification sync paused.",
+      swResult: swDiag,
+      local,
+      remote: {
+        ...remoteFailure,
+        apiBaseUrl,
+        requirements: REMOTE_PUSH_REQUIREMENTS,
+      },
+      status: remoteFailure.status,
+      message: remoteFailure.message,
     };
   }
 
   if (!backendConfig || !backendConfig.enabled) {
+    const msg = "Backend proactive notifications are currently disabled by configuration.";
     return {
       capabilities: cap,
       backendConfig,
       meta,
+      swResult: swDiag,
+      local,
+      remote: {
+        status: NOTIFICATION_STATES.BACKEND_DISABLED,
+        configured: true,
+        enabled: false,
+        apiBaseUrl,
+        message: msg,
+        requirements: REMOTE_PUSH_REQUIREMENTS,
+      },
       status: NOTIFICATION_STATES.BACKEND_DISABLED,
-      message: "Backend proactive notifications are currently disabled by configuration.",
+      message: msg,
+    };
+  }
+
+  if (!backendConfig.vapidPublicKey) {
+    const msg =
+      "Remote push is enabled on the server, but VAPID_PUBLIC_KEY is missing. Push subscriptions cannot be created yet.";
+    return {
+      capabilities: cap,
+      backendConfig,
+      meta,
+      swResult: swDiag,
+      local,
+      remote: {
+        status: NOTIFICATION_STATES.BACKEND_DISABLED,
+        configured: true,
+        enabled: false,
+        apiBaseUrl,
+        message: msg,
+        requirements: REMOTE_PUSH_REQUIREMENTS,
+      },
+      status: NOTIFICATION_STATES.BACKEND_DISABLED,
+      message: msg,
     };
   }
 
@@ -227,23 +389,42 @@ export async function reconcileNotificationState(options = {}) {
       capabilities: cap,
       backendConfig,
       meta,
+      swResult: swDiag,
+      local,
+      remote: {
+        status: cap.status,
+        configured: true,
+        enabled: true,
+        apiBaseUrl,
+        message: cap.reason,
+        requirements: [],
+      },
       status: cap.status,
       message: cap.reason,
     };
   }
 
-  const swDiag = options.swResult || (await registerZeroVisServiceWorker(options));
-  if (!swDiag.registered || !swDiag.registration) {
+  if (!swDiag || !swDiag.registered || !swDiag.registration) {
+    const msg =
+      swDiag && swDiag.reason === "DEV_HMR_PROTECTED"
+        ? "Service worker not registered yet in Vite dev mode (registers when you enable notifications, or set VITE_ENABLE_DEV_SW=true)."
+        : (swDiag && swDiag.error) || "Service worker is not registered yet.";
     return {
       capabilities: cap,
       backendConfig,
       meta,
       swResult: swDiag,
+      local,
+      remote: {
+        status: NOTIFICATION_STATES.SERVICE_WORKER_UNAVAILABLE,
+        configured: true,
+        enabled: true,
+        apiBaseUrl,
+        message: msg,
+        requirements: [],
+      },
       status: NOTIFICATION_STATES.SERVICE_WORKER_UNAVAILABLE,
-      message:
-        swDiag.reason === "DEV_HMR_PROTECTED"
-          ? "Service worker disabled in Vite dev mode (set VITE_ENABLE_DEV_SW=true or use preview build)."
-          : swDiag.error || "Service worker is not registered yet.",
+      message: msg,
     };
   }
 
@@ -261,15 +442,25 @@ export async function reconcileNotificationState(options = {}) {
       // Ignore if already deleted
     }
     clearSubscriptionMeta(storage);
+    const nextStatus =
+      cap.permission === "granted"
+        ? NOTIFICATION_STATES.PERMISSION_GRANTED
+        : NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED;
     return {
       capabilities: cap,
       backendConfig,
       meta: null,
       swResult: swDiag,
-      status:
-        cap.permission === "granted"
-          ? NOTIFICATION_STATES.PERMISSION_GRANTED
-          : NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED,
+      local,
+      remote: {
+        status: nextStatus,
+        configured: true,
+        enabled: true,
+        apiBaseUrl,
+        message: "Completed pending unsubscription.",
+        requirements: [],
+      },
+      status: nextStatus,
       message: "Completed pending unsubscription.",
     };
   }
@@ -280,30 +471,50 @@ export async function reconcileNotificationState(options = {}) {
       await api.deleteSubscription(meta.subscriptionId, meta.managementToken).catch(() => {});
     }
     clearSubscriptionMeta(storage);
+    const nextStatus =
+      cap.permission === "granted"
+        ? NOTIFICATION_STATES.PERMISSION_GRANTED
+        : NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED;
     return {
       capabilities: cap,
       backendConfig,
       meta: null,
       swResult: swDiag,
-      status:
-        cap.permission === "granted"
-          ? NOTIFICATION_STATES.PERMISSION_GRANTED
-          : NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED,
+      local,
+      remote: {
+        status: nextStatus,
+        configured: true,
+        enabled: true,
+        apiBaseUrl,
+        message: "Browser push subscription missing; re-enable to register.",
+        requirements: [],
+      },
+      status: nextStatus,
       message: "Browser push subscription missing; re-enable to register.",
     };
   }
 
   // Browser sub exists but local managementToken missing -> recovery needed (no takeover)
   if (browserSub && (!meta || !meta.subscriptionId || !meta.managementToken)) {
+    const msg =
+      "Browser subscription exists without local ownership token. Click Recover Notifications to reset safely.";
     return {
       capabilities: cap,
       backendConfig,
       meta,
       browserSub,
       swResult: swDiag,
+      local,
+      remote: {
+        status: NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED,
+        configured: true,
+        enabled: true,
+        apiBaseUrl,
+        message: msg,
+        requirements: [],
+      },
       status: NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED,
-      message:
-        "Browser subscription exists without local ownership token. Click Recover Notifications to reset safely.",
+      message: msg,
     };
   }
 
@@ -315,14 +526,24 @@ export async function reconcileNotificationState(options = {}) {
     backendConfig.vapidPublicKey &&
     meta.vapidPublicKey !== backendConfig.vapidPublicKey
   ) {
+    const msg = "Server VAPID key rotated; recover subscription to resume alerts.";
     return {
       capabilities: cap,
       backendConfig,
       meta,
       browserSub,
       swResult: swDiag,
+      local,
+      remote: {
+        status: NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED,
+        configured: true,
+        enabled: true,
+        apiBaseUrl,
+        message: msg,
+        requirements: [],
+      },
       status: NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED,
-      message: "Server VAPID key rotated; recover subscription to resume alerts.",
+      message: msg,
     };
   }
 
@@ -357,58 +578,299 @@ export async function reconcileNotificationState(options = {}) {
         };
       }
       writeSubscriptionMeta(activeMeta, storage);
+      const msg = "Proactive notifications active for your selected corridor.";
       return {
         capabilities: cap,
         backendConfig,
         meta: activeMeta,
         browserSub,
         swResult: swDiag,
+        local,
+        remote: {
+          status: NOTIFICATION_STATES.SUBSCRIPTION_ACTIVE,
+          configured: true,
+          enabled: true,
+          apiBaseUrl,
+          message: msg,
+          requirements: [],
+        },
         status: NOTIFICATION_STATES.SUBSCRIPTION_ACTIVE,
-        message: "Proactive notifications active for your selected corridor.",
+        message: msg,
       };
     } catch (err) {
       if (err && (err.status === 404 || err.status === 403 || err.status === 401)) {
+        const nextStatus =
+          err.status === 404
+            ? NOTIFICATION_STATES.SUBSCRIPTION_EXPIRED
+            : NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED;
+        const msg =
+          err.status === 404
+            ? "Subscription expired or removed on server; click Recover to re-subscribe."
+            : "Ownership token invalid on server; click Recover to re-subscribe cleanly.";
         return {
           capabilities: cap,
           backendConfig,
           meta,
           browserSub,
           swResult: swDiag,
-          status:
-            err.status === 404
-              ? NOTIFICATION_STATES.SUBSCRIPTION_EXPIRED
-              : NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED,
-          message:
-            err.status === 404
-              ? "Subscription expired or removed on server; click Recover to re-subscribe."
-              : "Ownership token invalid on server; click Recover to re-subscribe cleanly.",
+          local,
+          remote: {
+            status: nextStatus,
+            configured: true,
+            enabled: true,
+            apiBaseUrl,
+            message: msg,
+            requirements: [],
+          },
+          status: nextStatus,
+          message: msg,
         };
       }
+      const msg = err && err.message ? err.message : "Failed to verify subscription.";
       return {
         capabilities: cap,
         backendConfig,
         meta,
         browserSub,
         swResult: swDiag,
+        local,
+        remote: {
+          status: NOTIFICATION_STATES.TEMPORARY_ERROR,
+          configured: true,
+          enabled: true,
+          apiBaseUrl,
+          message: msg,
+          requirements: [],
+        },
         status: NOTIFICATION_STATES.TEMPORARY_ERROR,
-        message: err && err.message ? err.message : "Failed to verify subscription.",
+        message: msg,
       };
     }
   }
 
+  const nextStatus =
+    cap.permission === "granted"
+      ? NOTIFICATION_STATES.PERMISSION_GRANTED
+      : NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED;
   return {
     capabilities: cap,
     backendConfig,
     meta: null,
     swResult: swDiag,
-    status:
-      cap.permission === "granted"
-        ? NOTIFICATION_STATES.PERMISSION_GRANTED
-        : NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED,
+    local,
+    remote: {
+      status: nextStatus,
+      configured: true,
+      enabled: true,
+      apiBaseUrl,
+      message: "Remote push backend is ready. Enable notifications to subscribe.",
+      requirements: [],
+    },
+    status: nextStatus,
     message: "Notifications are not enabled yet.",
   };
 }
 
+/**
+ * Capability A: Enable local browser notifications without requiring a backend or VAPID key.
+ * Requests permission strictly inside a user click gesture and registers/reuses /sw.js.
+ */
+export async function enableLocalNotifications(options = {}) {
+  const notifApi =
+    options.NotificationObj ??
+    (typeof Notification !== "undefined" ? Notification : null);
+  const nav = options.navigatorObj ?? (typeof navigator !== "undefined" ? navigator : null);
+  const cap = detectNotificationCapabilities(options);
+
+  if (!cap.localSupported || !notifApi) {
+    throw new Error(cap.localReason || "Browser does not support local notifications.");
+  }
+
+  if (notifApi.permission === "denied") {
+    throw new Error(
+      "Notifications are blocked in your browser. Open Site Settings, set Notifications to Allow, and reload."
+    );
+  }
+
+  if (notifApi.permission !== "granted") {
+    const result = await notifApi.requestPermission();
+    if (result === "denied") {
+      throw new Error(
+        "Notification permission was denied. Enable notifications in browser site settings."
+      );
+    }
+    if (result !== "granted") {
+      throw new Error(
+        "Notification permission was dismissed. Click Enable Notifications again to allow alerts."
+      );
+    }
+  }
+
+  let swResult = options.swResult || null;
+  if (!swResult && cap.hasServiceWorker) {
+    swResult = await registerZeroVisServiceWorker({
+      ...options,
+      forceDev: true,
+    });
+    if (swResult.registered && swResult.registration) {
+      swResult = {
+        ...swResult,
+        registration: await waitForServiceWorkerReady(nav, swResult.registration),
+      };
+    }
+  }
+
+  const usesSw = Boolean(
+    swResult?.registered &&
+      swResult?.registration &&
+      typeof swResult.registration.showNotification === "function"
+  );
+
+  return {
+    permission: "granted",
+    swResult,
+    deliveryMode: usesSw ? "service-worker" : "window-notification",
+    swError: swResult && !swResult.registered ? swResult.error || swResult.reason : null,
+  };
+}
+
+/**
+ * Capability A: Send a real local browser test notification (works in dev and prod builds).
+ * Never fakes delivery; records local history only after the browser call succeeds.
+ */
+export async function sendLocalTestNotification(
+  {
+    corridorId = "yamuna-expressway",
+    language = "en-IN",
+    severity = "PATCHY_FOG",
+    category = null,
+    notifications = null,
+  } = {},
+  options = {}
+) {
+  const notifApi =
+    options.NotificationObj ??
+    (typeof Notification !== "undefined" ? Notification : null);
+  const nav = options.navigatorObj ?? (typeof navigator !== "undefined" ? navigator : null);
+  const cap = detectNotificationCapabilities(options);
+
+  if (notifications && notifications.masterEnabled === false) {
+    throw new Error("Notifications are turned off. Enable Notifications first to send a test alert.");
+  }
+  if (!cap.localSupported || !notifApi) {
+    throw new Error(cap.localReason || "Browser does not support local notifications.");
+  }
+  if (notifApi.permission === "denied") {
+    throw new Error(
+      "Notifications are blocked in your browser site settings. Set Notifications to Allow and reload."
+    );
+  }
+  if (notifApi.permission !== "granted") {
+    throw new Error(
+      "Browser notification permission has not been granted yet. Click Enable Notifications first."
+    );
+  }
+
+  let swResult = options.swResult || null;
+  if (!swResult && cap.hasServiceWorker) {
+    swResult = await registerZeroVisServiceWorker({
+      ...options,
+      forceDev: true,
+    });
+    if (swResult.registered && swResult.registration) {
+      swResult = {
+        ...swResult,
+        registration: await waitForServiceWorkerReady(nav, swResult.registration),
+      };
+    }
+  }
+
+  const resolvedSeverity =
+    severity === "CRITICAL"
+      ? "PILEUP_RISK"
+      : severity === "HIGH_AND_CRITICAL"
+        ? "HIGH"
+        : severity === "ALL"
+          ? "PATCHY_FOG"
+          : severity;
+  const resolvedCategory =
+    category || (resolvedSeverity === "PILEUP_RISK" ? "pileup" : "fog");
+
+  const nowMs = Date.now();
+  const payload = {
+    schemaVersion: "1.0",
+    eventId: `${corridorId}#ttp0sb#v1#g0#${resolvedSeverity}#local-test-${nowMs}`,
+    title:
+      language === "hi-IN"
+        ? "ZeroVis लोकल परीक्षण अलर्ट"
+        : "ZeroVis Local Test Alert",
+    body:
+      language === "hi-IN"
+        ? `${corridorId} के लिए लोकल सुरक्षा अलर्ट इस डिवाइस पर काम कर रहे हैं।`
+        : `Local safety alerts are working on this device for ${corridorId}.`,
+    severity: resolvedSeverity,
+    category: resolvedCategory,
+    source: "local",
+    corridorId,
+    geohash: "ttp0sb",
+    language,
+    occurredAtMs: nowMs,
+    expiresAtMs: nowMs + 180_000,
+    simulation: true,
+    historical: true,
+  };
+
+  let deliveryMode = "window-notification";
+  let swWarning = null;
+
+  if (
+    swResult?.registered &&
+    swResult?.registration &&
+    typeof swResult.registration.showNotification === "function"
+  ) {
+    try {
+      await swResult.registration.showNotification(payload.title, {
+        body: payload.body,
+        icon: "/icons/icon-192.png",
+        tag: `zerovis-local-test-${corridorId}`,
+        data: { corridorId, simulation: true, localTest: true },
+      });
+      deliveryMode = "service-worker";
+    } catch (swErr) {
+      swWarning = swErr?.message || "Service worker showNotification failed; fell back to Notification API.";
+    }
+  } else if (swResult && !swResult.registered && swResult.error) {
+    swWarning = swResult.error;
+  }
+
+  if (deliveryMode !== "service-worker") {
+    if (typeof notifApi !== "function") {
+      throw new Error(
+        swWarning ||
+          "Service worker notification failed and window Notification constructor is unavailable."
+      );
+    }
+    new notifApi(payload.title, {
+      body: payload.body,
+      icon: "/icons/icon-192.png",
+      tag: `zerovis-local-test-${corridorId}`,
+    });
+  }
+
+  const record = { ...payload, receivedAtMs: nowMs };
+  const history = await appendLocalHistoryRecord(record, options);
+  return {
+    history,
+    record,
+    deliveryMode,
+    swWarning,
+    swResult,
+  };
+}
+
+/**
+ * Capability B: Enable remote Web Push (requires backend /notifications/config + VAPID key).
+ */
 export async function enableNotifications(
   { corridorId, language, minSeverity = "PATCHY_FOG", vapidPublicKey },
   options = {}
@@ -421,7 +883,7 @@ export async function enableNotifications(
   const cap = detectNotificationCapabilities(options);
 
   if (!cap.supported) {
-    throw new Error(cap.reason || "Browser does not support notifications.");
+    throw new Error(cap.reason || "Browser does not support Web Push notifications.");
   }
 
   // Request permission IMMEDIATELY inside user gesture before async config/SW calls
@@ -444,9 +906,13 @@ export async function enableNotifications(
     }));
 
   const appServerKey = urlBase64ToUint8Array(pubKey);
-  const swRes = options.swResult || (await registerZeroVisServiceWorker(options));
+  const swRes =
+    options.swResult ||
+    (await registerZeroVisServiceWorker({ ...options, forceDev: true }));
   if (!swRes.registered || !swRes.registration || !swRes.registration.pushManager) {
-    throw new Error("Service worker PushManager is unavailable.");
+    throw new Error(
+      swRes.error || "Service worker PushManager is unavailable."
+    );
   }
 
   let browserSub = await swRes.registration.pushManager.getSubscription();
@@ -581,7 +1047,9 @@ export async function recoverNotificationSubscription(
   { corridorId, language, minSeverity = "PATCHY_FOG", vapidPublicKey },
   options = {}
 ) {
-  const swRes = options.swResult || (await registerZeroVisServiceWorker(options));
+  const swRes =
+    options.swResult ||
+    (await registerZeroVisServiceWorker({ ...options, forceDev: true }));
   if (
     swRes.registration &&
     swRes.registration.pushManager &&

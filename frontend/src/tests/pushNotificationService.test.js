@@ -3,9 +3,11 @@ import {
   NOTIFICATION_STATES,
   detectNotificationCapabilities,
   disableNotifications,
+  enableLocalNotifications,
   enableNotifications,
   reconcileNotificationState,
   recoverNotificationSubscription,
+  sendLocalTestNotification,
   triggerLocalDemoNotification,
   updateNotificationPreferences,
   urlBase64ToUint8Array,
@@ -315,5 +317,101 @@ describe("pushNotificationService capability, lifecycle, and security", () => {
     await expect(
       triggerLocalDemoNotification({}, { isDev: false })
     ).rejects.toThrow(/disabled in production/);
+  });
+
+  it("reports HTTP 404 from /notifications/config as BACKEND_NOT_CONFIGURED while keeping local notifications usable", async () => {
+    const storage = makeMemoryStorage();
+    const env = makeMockBrowserEnv({ permission: "default" });
+    const notFoundErr = new Error("Not Found");
+    notFoundErr.status = 404;
+
+    const rec = await reconcileNotificationState({
+      ...env,
+      storage,
+      apiBaseUrl: "http://localhost:8000",
+      api: {
+        getNotificationConfig: vi.fn(async () => {
+          throw notFoundErr;
+        }),
+      },
+    });
+
+    expect(rec.status).toBe(NOTIFICATION_STATES.BACKEND_NOT_CONFIGURED);
+    expect(rec.remote.status).toBe(NOTIFICATION_STATES.BACKEND_NOT_CONFIGURED);
+    expect(rec.remote.enabled).toBe(false);
+    expect(rec.remote.message).toMatch(/HTTP 404/);
+    expect(rec.remote.requirements.length).toBeGreaterThan(0);
+    expect(rec.local.supported).toBe(true);
+    expect(rec.local.permission).toBe("default");
+    expect(rec.local.swRegistered).toBe(true);
+  });
+
+  it("supports local browser enable & test flows with SW and window Notification fallback", async () => {
+    const storage = makeMemoryStorage();
+    const envGranted = makeMockBrowserEnv({ permission: "default" });
+    const enabled = await enableLocalNotifications({ ...envGranted });
+    expect(envGranted.NotificationObj.requestPermission).toHaveBeenCalledTimes(1);
+    expect(enabled.permission).toBe("granted");
+    expect(enabled.deliveryMode).toBe("service-worker");
+
+    // Denied permission throws clear error
+    const envDenied = makeMockBrowserEnv({ permission: "denied" });
+    await expect(enableLocalNotifications({ ...envDenied })).rejects.toThrow(/blocked/i);
+
+    // Unsupported browser throws clear error
+    const envUnsupported = makeMockBrowserEnv({ notif: false });
+    await expect(enableLocalNotifications({ ...envUnsupported })).rejects.toThrow(/Notification API/i);
+
+    // Insecure context throws clear error
+    const envInsecure = makeMockBrowserEnv({ secure: false });
+    await expect(enableLocalNotifications({ ...envInsecure })).rejects.toThrow(/HTTPS/i);
+
+    // Test notification via Service Worker records history only after showNotification resolves
+    const envTestSw = makeMockBrowserEnv({ permission: "granted" });
+    const swSend = await sendLocalTestNotification(
+      { corridorId: "yamuna-expressway", language: "en-IN", severity: "PATCHY_FOG" },
+      { ...envTestSw, idbFactory: null, storage }
+    );
+    expect(swSend.deliveryMode).toBe("service-worker");
+    expect(envTestSw.reg.showNotification).toHaveBeenCalledTimes(1);
+    expect(swSend.history[0].title).toBe("ZeroVis Local Test Alert");
+
+    // Fallback to window Notification constructor when SW registration fails
+    const notifCtor = vi.fn();
+    notifCtor.permission = "granted";
+    notifCtor.requestPermission = vi.fn(async () => "granted");
+    const envFallback = makeMockBrowserEnv({ permission: "granted", sw: false });
+    const fallbackRes = await sendLocalTestNotification(
+      { corridorId: "nh-44", language: "en-IN", severity: "PILEUP_RISK" },
+      {
+        ...envFallback,
+        NotificationObj: notifCtor,
+        swResult: {
+          supported: true,
+          secureContext: true,
+          registered: false,
+          reason: "REGISTRATION_FAILED",
+          error: "SW blocked",
+          registration: null,
+        },
+        idbFactory: null,
+        storage,
+      }
+    );
+    expect(fallbackRes.deliveryMode).toBe("window-notification");
+    expect(fallbackRes.swWarning).toBe("SW blocked");
+    expect(notifCtor).toHaveBeenCalledTimes(1);
+
+    // Refuses to send or fabricate history if permission is not granted
+    const historyBefore = await readNotificationHistory({ idbFactory: null, storage });
+    const envNotGranted = makeMockBrowserEnv({ permission: "default" });
+    await expect(
+      sendLocalTestNotification(
+        { corridorId: "nh-44" },
+        { ...envNotGranted, idbFactory: null, storage }
+      )
+    ).rejects.toThrow(/permission has not been granted/i);
+    const historyAfter = await readNotificationHistory({ idbFactory: null, storage });
+    expect(historyAfter.length).toBe(historyBefore.length);
   });
 });

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { RISK_LEVELS } from "../data/corridorConfig";
+import { RISK_LEVELS } from "../data/demoScenarios";
 
 const LANE_RATIOS = {
   1: 0.26,
@@ -76,7 +76,7 @@ function drawGlassPill(ctx, cx, cy, text, accentColor, bgColor = "rgba(8, 10, 14
   ctx.restore();
 }
 
-function drawRoadbed(ctx, w, h, sim, timeSec) {
+function drawRoadbed(ctx, w, h, sim, timeSec, visualState, reducedMotion) {
   const topEdge = 24;
   const bottomEdge = h - 24;
   const roadH = Math.max(80, bottomEdge - topEdge);
@@ -98,7 +98,7 @@ function drawRoadbed(ctx, w, h, sim, timeSec) {
     ctx.fillRect(0, laneY - 12, w, 24);
   });
 
-  // Tactical GeoHash sector background highlights & borders
+  // Tactical GeoHash sector background highlights & borders (smoothly blended)
   const segs = sim.geohashSegments || [];
   segs.forEach((seg, idx) => {
     const x0 = (seg.startPct / 100) * w;
@@ -106,15 +106,32 @@ function drawRoadbed(ctx, w, h, sim, timeSec) {
     const segW = x1 - x0;
     const isDanger = seg.risk === "PILEUP_RISK";
     const isAmber = seg.risk === "PATCHY_FOG";
+    const riskWeight = visualState.sectorRisk[seg.id] ?? (isDanger || isAmber ? 1 : 0);
+    const pileupMix = visualState.sectorPileup[seg.id] ?? (isDanger ? 1 : 0);
+    const selectMix = visualState.sectorSelected[seg.id] ?? 0;
 
-    if (isDanger || isAmber) {
+    if (riskWeight > 0.01) {
+      const r = Math.round(245 + (239 - 245) * pileupMix);
+      const g = Math.round(158 + (68 - 158) * pileupMix);
+      const b = Math.round(11 + (68 - 11) * pileupMix);
+      const peakAlpha = (0.07 + 0.05 * pileupMix) * riskWeight;
+      const edgeAlpha = 0.03 * riskWeight;
       const tint = ctx.createLinearGradient(x0, topEdge, x0, bottomEdge);
-      const rgba = isDanger ? "rgba(239, 68, 68," : "rgba(245, 158, 11,";
-      tint.addColorStop(0, `${rgba} 0.03)`);
-      tint.addColorStop(0.5, `${rgba} ${isDanger ? 0.12 : 0.07})`);
-      tint.addColorStop(1, `${rgba} 0.03)`);
+      tint.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${edgeAlpha.toFixed(3)})`);
+      tint.addColorStop(0.5, `rgba(${r}, ${g}, ${b}, ${peakAlpha.toFixed(3)})`);
+      tint.addColorStop(1, `rgba(${r}, ${g}, ${b}, ${edgeAlpha.toFixed(3)})`);
       ctx.fillStyle = tint;
       ctx.fillRect(x0, topEdge, segW, roadH);
+    }
+
+    // Subtle smooth highlight on the GeoHash cell containing the selected vehicle
+    if (selectMix > 0.01) {
+      ctx.save();
+      ctx.fillStyle = `rgba(248, 250, 252, ${(0.035 * selectMix).toFixed(3)})`;
+      ctx.fillRect(x0, topEdge, segW, roadH);
+      ctx.fillStyle = `rgba(248, 250, 252, ${(0.28 * selectMix).toFixed(3)})`;
+      ctx.fillRect(x0, topEdge + 1, segW, 1.5);
+      ctx.restore();
     }
 
     if (idx > 0) {
@@ -145,10 +162,12 @@ function drawRoadbed(ctx, w, h, sim, timeSec) {
     ctx.fill();
     ctx.strokeStyle = isDanger
       ? "rgba(239, 68, 68, 0.5)"
-      : "rgba(255, 255, 255, 0.11)";
+      : selectMix > 0.25
+        ? `rgba(248, 250, 252, ${(0.18 + 0.34 * selectMix).toFixed(3)})`
+        : "rgba(255, 255, 255, 0.11)";
     ctx.lineWidth = 1;
     ctx.stroke();
-    ctx.fillStyle = isDanger ? "#fca5a5" : "#94a3b8";
+    ctx.fillStyle = isDanger ? "#fca5a5" : selectMix > 0.5 ? "#f8fafc" : "#94a3b8";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(badgeText, bx + textW / 2, by + 8);
@@ -187,7 +206,9 @@ function drawRoadbed(ctx, w, h, sim, timeSec) {
   ctx.stroke();
 
   // Animated dashed lane markings between L1/L2 and L2/L3
-  const hasMotion = (sim.vehicles || []).some((v) => (v.effectiveSpeedKmh ?? v.speedKmh) > 0);
+  const hasMotion =
+    !reducedMotion &&
+    (sim.vehicles || []).some((v) => (v.effectiveSpeedKmh ?? v.speedKmh) > 0);
   const dashDrift = hasMotion ? (timeSec * 36) % 36 : 0;
   ctx.save();
   ctx.strokeStyle = "rgba(255, 255, 255, 0.19)";
@@ -250,9 +271,10 @@ function drawRoadbed(ctx, w, h, sim, timeSec) {
   return { topEdge, bottomEdge, roadH };
 }
 
-function drawVolumetricFog(ctx, w, topEdge, roadH, sim, timeSec, points) {
+function drawVolumetricFog(ctx, w, topEdge, roadH, sim, timeSec, points, visualState, reducedMotion) {
   const { fogZones = [], risk, visibilityMeters } = sim;
-  if (!fogZones.length && risk === "CLEAR") return;
+  const fogAlpha = visualState.fogIntensity;
+  if (fogAlpha <= 0.01 && !fogZones.length && risk === "CLEAR") return;
 
   const isPileup = risk === "PILEUP_RISK";
   const zones = fogZones.length
@@ -263,8 +285,9 @@ function drawVolumetricFog(ctx, w, topEdge, roadH, sim, timeSec, points) {
     const zx = (zone.startPct / 100) * w;
     const zw = (zone.widthPct / 100) * w;
 
-    // Dense drifting volumetric black-fog clouds (clipped softly around zone)
+    // Dense drifting volumetric black-fog clouds (smoothly faded without delaying alert pill)
     ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, fogAlpha));
     ctx.beginPath();
     ctx.rect(Math.max(0, zx - 30), topEdge, zw + 60, roadH);
     ctx.clip();
@@ -279,9 +302,11 @@ function drawVolumetricFog(ctx, w, topEdge, roadH, sim, timeSec, points) {
     ctx.fillStyle = baseGrad;
     ctx.fillRect(zx - 30, topEdge, zw + 60, roadH);
 
-    // Drifting multi-layered fog banks
+    // Drifting multi-layered fog banks (static when reduced motion is active)
     FOG_PUFFS.forEach((puff, idx) => {
-      const drift = Math.sin(timeSec * puff.speed * 2 + puff.phase) * (zw * 0.14);
+      const drift = reducedMotion
+        ? 0
+        : Math.sin(timeSec * puff.speed * 2 + puff.phase) * (zw * 0.14);
       const px = zx + puff.dx * zw + drift;
       const py = topEdge + puff.dy * roadH;
       const r = Math.max(zw * puff.rx, roadH * puff.ry);
@@ -303,7 +328,7 @@ function drawVolumetricFog(ctx, w, topEdge, roadH, sim, timeSec, points) {
     ctx.restore();
 
     // Expanding Crimson Radar Sweep Ring inside PILEUP_RISK convoy centroid
-    if (isPileup) {
+    if (isPileup && !reducedMotion) {
       const targetPts = points.filter((p) => p.vehicle.isConvoy);
       const center = targetPts.length
         ? targetPts.reduce(
@@ -312,22 +337,21 @@ function drawVolumetricFog(ctx, w, topEdge, roadH, sim, timeSec, points) {
           )
         : { x: zx + zw * 0.48, y: topEdge + roadH * 0.5 };
 
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, fogAlpha));
       [0, 0.5].forEach((offset) => {
         const phase = (timeSec * 0.48 + offset) % 1;
         const radius = 24 + phase * Math.min(zw * 0.55, roadH * 0.78);
         const alpha = (1 - phase) * 0.52;
-        ctx.save();
         ctx.strokeStyle = `rgba(239, 68, 68, ${alpha.toFixed(3)})`;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.restore();
       });
 
       // Subtle spinning LiDAR sweep sector
       const sweepAngle = timeSec * 1.45;
-      ctx.save();
       ctx.translate(center.x, center.y);
       ctx.rotate(sweepAngle);
       ctx.beginPath();
@@ -339,18 +363,20 @@ function drawVolumetricFog(ctx, w, topEdge, roadH, sim, timeSec, points) {
       ctx.restore();
     }
 
-    // Crisp status tag positioned cleanly below the top GeoHash sector pill row
-    const tagText = isPileup
-      ? `● BLACK-FOG BANK · ${visibilityMeters}m VISIBILITY · PILEUP RISK`
-      : `● PATCHY FOG POCKET · ${visibilityMeters}m VISIBILITY · CAUTION`;
-    drawGlassPill(
-      ctx,
-      zx + zw * 0.5,
-      topEdge + 34,
-      tagText,
-      isPileup ? "rgba(239, 68, 68, 0.65)" : "rgba(245, 158, 11, 0.62)",
-      "rgba(10, 11, 15, 0.92)"
-    );
+    // Immediate crisp warning pill (never delayed for fog fade animation)
+    if (risk !== "CLEAR") {
+      const tagText = isPileup
+        ? `● BLACK-FOG BANK · ${visibilityMeters}m VISIBILITY · PILEUP RISK`
+        : `● PATCHY FOG POCKET · ${visibilityMeters}m VISIBILITY · CAUTION`;
+      drawGlassPill(
+        ctx,
+        zx + zw * 0.5,
+        topEdge + 34,
+        tagText,
+        isPileup ? "rgba(239, 68, 68, 0.65)" : "rgba(245, 158, 11, 0.62)",
+        "rgba(10, 11, 15, 0.92)"
+      );
+    }
   });
 }
 
@@ -448,14 +474,21 @@ function drawBrakeAndMotionTrails(ctx, point, mapPosToXY) {
   ctx.restore();
 }
 
-function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVehicleId) {
+function drawVehicleNode(
+  ctx,
+  point,
+  sim,
+  timeSec,
+  selectionAlpha,
+  hoverAlpha,
+  reducedMotion
+) {
   const { vehicle, x, y } = point;
   const category = getVehicleCategory(vehicle);
   const { w, h } = getVehicleDimensions(category);
   const isParked = category === "PARKED";
   const isConvoy = Boolean(vehicle.isConvoy);
-  const isSelected = vehicle.id === selectedVehicleId;
-  const isHovered = vehicle.id === hoveredVehicleId;
+  const isSelected = selectionAlpha > 0.55;
   const speed = Math.round(vehicle.effectiveSpeedKmh ?? vehicle.speedKmh ?? 0);
   const brakeIntensity = vehicle.brakingIntensity || 0;
   const isBraking = brakeIntensity > 0.25 || (sim.risk === "PILEUP_RISK" && isConvoy);
@@ -503,7 +536,7 @@ function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVeh
   drawRoundedRectPath(ctx, left, top, w, h, category === "TRUCK" ? 3 : 6);
   ctx.fillStyle = hullFill;
   ctx.fill();
-  ctx.lineWidth = isSelected ? 1.8 : 1.3;
+  ctx.lineWidth = 1.3 + selectionAlpha * 0.5;
   ctx.strokeStyle = hullStroke;
   ctx.stroke();
 
@@ -535,18 +568,19 @@ function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVeh
   ctx.fillRect(left + 0.8, top + 3, 2.2, 3.6);
   ctx.fillRect(left + 0.8, top + h - 6.6, 2.2, 3.6);
 
-  const hazardOn = Math.sin(timeSec * 8) > 0;
+  const hazardOn = reducedMotion ? true : Math.sin(timeSec * 4.5) > 0;
   ctx.fillStyle = isParked
     ? hazardOn
       ? "#fbbf24"
-      : "#78350f"
+      : "#92400e"
     : "#f8fafc";
   ctx.fillRect(left + w - 2.8, top + 3, 2.2, 3.6);
   ctx.fillRect(left + w - 2.8, top + h - 6.6, 2.2, 3.6);
 
-  // Selected or Hovered Waymo-style corner lock brackets
-  if (isSelected || isHovered) {
-    const pad = 7;
+  // Smoothly eased Selected / Hovered Waymo-style corner lock brackets
+  const bracketAlpha = Math.max(selectionAlpha, hoverAlpha * 0.55);
+  if (bracketAlpha > 0.02) {
+    const pad = 12 - selectionAlpha * 5 - (1 - selectionAlpha) * hoverAlpha * 2;
     const bx = left - pad;
     const by = top - pad;
     const bw = w + pad * 2;
@@ -554,8 +588,8 @@ function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVeh
     const corner = 6;
 
     ctx.save();
-    ctx.strokeStyle = isSelected ? "#ffffff" : "rgba(248, 250, 252, 0.55)";
-    ctx.lineWidth = isSelected ? 1.5 : 1;
+    ctx.strokeStyle = `rgba(248, 250, 252, ${bracketAlpha.toFixed(3)})`;
+    ctx.lineWidth = 1 + selectionAlpha * 0.5;
     ctx.beginPath();
     // Top-left
     ctx.moveTo(bx, by + corner);
@@ -580,17 +614,21 @@ function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVeh
   // False-positive inspection reticle around lone parked vehicle
   if (isParked && sim.falsePositiveSuppressed) {
     const ringRadius = 29;
-    const sonarPhase = (timeSec * 0.75) % 1;
     ctx.save();
-    ctx.strokeStyle = `rgba(245, 158, 11, ${(0.55 * (1 - sonarPhase)).toFixed(3)})`;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.arc(x, y, 22 + sonarPhase * 22, 0, Math.PI * 2);
-    ctx.stroke();
+    if (!reducedMotion) {
+      const sonarPhase = (timeSec * 0.65) % 1;
+      ctx.strokeStyle = `rgba(245, 158, 11, ${(0.5 * (1 - sonarPhase)).toFixed(3)})`;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(x, y, 22 + sonarPhase * 22, 0, Math.PI * 2);
+      ctx.stroke();
+    }
 
-    // Rotating segmented amber reticle
+    // Segmented amber reticle (calm static alignment under reduced motion)
     ctx.translate(x, y);
-    ctx.rotate(timeSec * 0.85);
+    if (!reducedMotion) {
+      ctx.rotate(timeSec * 0.75);
+    }
     ctx.strokeStyle = "rgba(245, 158, 11, 0.88)";
     ctx.lineWidth = 1.5;
     for (let seg = 0; seg < 4; seg += 1) {
@@ -616,11 +654,9 @@ function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVeh
     ? sim.falsePositiveSuppressed
       ? "STOPPED · SUPPRESSED"
       : "STOPPED"
-    : vehicle.hasRawSpeed === false
-      ? "—"
-      : isBraking
-        ? `${speed} km/h · BRK`
-        : `${speed} km/h`;
+    : isBraking
+      ? `${speed} km/h · BRK`
+      : `${speed} km/h`;
   const tagText = `${vehicle.id}  ${subLabel}`;
 
   ctx.save();
@@ -656,11 +692,7 @@ function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVeh
   };
 }
 
-export default function ExpresswaySimulator({
-  simulation,
-  onSelectVehicle,
-  liveHasData = true,
-}) {
+export default function ExpresswaySimulator({ simulation, onSelectVehicle }) {
   const {
     risk,
     vehicles,
@@ -687,6 +719,34 @@ export default function ExpresswaySimulator({
     let cssW = canvas.clientWidth || 720;
     let cssH = canvas.clientHeight || 300;
     const startMs = performance.now();
+    let lastFrameMs = startMs;
+
+    const motionQuery =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    let reducedMotion = Boolean(motionQuery?.matches);
+    const handleMotionChange = (event) => {
+      reducedMotion = Boolean(event.matches);
+    };
+    motionQuery?.addEventListener?.("change", handleMotionChange);
+
+    // Smooth visual blend state (purely cosmetic — never delays alert text or telemetry)
+    const visualState = {
+      fogIntensity: simRef.current?.risk === "CLEAR" ? 0 : 1,
+      sectorRisk: {},
+      sectorPileup: {},
+      sectorSelected: {},
+      vehicleSelect: {},
+      vehicleHover: {},
+    };
+
+    const easeValue = (curr, target, speed, dt) => {
+      if (reducedMotion) return target;
+      const factor = 1 - Math.exp(-speed * dt);
+      const next = curr + (target - curr) * factor;
+      return Math.abs(target - next) < 0.004 ? target : next;
+    };
 
     const syncCanvasSize = () => {
       const rect = canvas.getBoundingClientRect();
@@ -711,15 +771,58 @@ export default function ExpresswaySimulator({
 
     const renderFrame = (now) => {
       syncCanvasSize();
+      const dt = Math.min(0.08, Math.max(0.004, (now - lastFrameMs) / 1000));
+      lastFrameMs = now;
       const dpr = Math.min(2.5, window.devicePixelRatio || 1);
       const timeSec = (now - startMs) / 1000;
       const sim = simRef.current;
+
+      // Update smoothed visual weights
+      const fogTarget = sim.risk === "CLEAR" && !(sim.fogZones || []).length ? 0 : 1;
+      visualState.fogIntensity = easeValue(visualState.fogIntensity, fogTarget, 7, dt);
+
+      const selectedVehicle =
+        (sim.vehicles || []).find((v) => v.id === sim.selectedVehicleId) ||
+        sim.vehicles?.[0] ||
+        null;
+
+      (sim.geohashSegments || []).forEach((seg) => {
+        const isHazard = seg.risk === "PATCHY_FOG" || seg.risk === "PILEUP_RISK";
+        const isPileup = seg.risk === "PILEUP_RISK";
+        const isSelectedSeg = selectedVehicle?.geohash === seg.id;
+        visualState.sectorRisk[seg.id] = easeValue(
+          visualState.sectorRisk[seg.id] ?? (isHazard ? 1 : 0),
+          isHazard ? 1 : 0,
+          8,
+          dt
+        );
+        visualState.sectorPileup[seg.id] = easeValue(
+          visualState.sectorPileup[seg.id] ?? (isPileup ? 1 : 0),
+          isPileup ? 1 : 0,
+          8,
+          dt
+        );
+        visualState.sectorSelected[seg.id] = easeValue(
+          visualState.sectorSelected[seg.id] ?? (isSelectedSeg ? 1 : 0),
+          isSelectedSeg ? 1 : 0,
+          10,
+          dt
+        );
+      });
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.canvasWidthCss = cssW;
 
-      const { topEdge, roadH } = drawRoadbed(ctx, cssW, cssH, sim, timeSec);
+      const { topEdge, roadH } = drawRoadbed(
+        ctx,
+        cssW,
+        cssH,
+        sim,
+        timeSec,
+        visualState,
+        reducedMotion
+      );
 
       const mapPosToXY = (posPct, laneIdx) => ({
         x: (posPct / 100) * cssW,
@@ -732,24 +835,43 @@ export default function ExpresswaySimulator({
       });
 
       // Layer 1: Volumetric drifting fog clouds + radar sweep
-      drawVolumetricFog(ctx, cssW, topEdge, roadH, sim, timeSec, points);
+      drawVolumetricFog(
+        ctx,
+        cssW,
+        topEdge,
+        roadH,
+        sim,
+        timeSec,
+        points,
+        visualState,
+        reducedMotion
+      );
 
       // Layer 2: Inter-vehicle V2X mesh telemetry arcs
-      drawV2XMesh(ctx, points, sim.risk, timeSec);
+      drawV2XMesh(ctx, points, sim.risk, reducedMotion ? 0 : timeSec);
 
       // Layer 3: Motion & crimson hard-braking light trails
       points.forEach((pt) => drawBrakeAndMotionTrails(ctx, pt, mapPosToXY));
 
-      // Layer 4: Vehicles, headlight cones, brake blooms, reticles & hitboxes
+      // Layer 4: Vehicles, headlight cones, brake blooms, eased reticles & hitboxes
       const boxes = [];
       points.forEach((pt) => {
+        const id = pt.vehicle.id;
+        const selTarget = id === sim.selectedVehicleId ? 1 : 0;
+        const hovTarget = id === hoveredVehicleIdRef.current ? 1 : 0;
+        const selAlpha = easeValue(visualState.vehicleSelect[id] ?? selTarget, selTarget, 12, dt);
+        const hovAlpha = easeValue(visualState.vehicleHover[id] ?? hovTarget, hovTarget, 14, dt);
+        visualState.vehicleSelect[id] = selAlpha;
+        visualState.vehicleHover[id] = hovAlpha;
+
         const box = drawVehicleNode(
           ctx,
           pt,
           sim,
           timeSec,
-          sim.selectedVehicleId,
-          hoveredVehicleIdRef.current
+          selAlpha,
+          hovAlpha,
+          reducedMotion
         );
         boxes.push(box);
       });
@@ -764,6 +886,7 @@ export default function ExpresswaySimulator({
     return () => {
       if (frameId) cancelAnimationFrame(frameId);
       resizeObserver?.disconnect();
+      motionQuery?.removeEventListener?.("change", handleMotionChange);
     };
   }, []);
 
@@ -830,10 +953,6 @@ export default function ExpresswaySimulator({
           const hasConsensusScore =
             typeof segment.consensusScore === "number" &&
             !Number.isNaN(segment.consensusScore);
-          const visibilityLabel =
-            typeof segment.visibilityMeters === "number"
-              ? `VIS ${segment.visibilityMeters}m`
-              : "VIS —";
 
           return (
             <div
@@ -867,7 +986,7 @@ export default function ExpresswaySimulator({
               </div>
 
               <div className="geohash-meta">
-                <span>{visibilityLabel}</span>
+                <span>VIS {segment.visibilityMeters}m</span>
                 <span>{segment.vehicleCount} VEH</span>
                 {hasConsensusScore && (
                   <span>CONS {Math.round(segment.consensusScore * 100)}%</span>
@@ -891,21 +1010,10 @@ export default function ExpresswaySimulator({
           onMouseMove={handleCanvasMouseMove}
           onMouseLeave={handleCanvasMouseLeave}
         />
-
-        {/* EMPTY LIVE STATE NOTICE (NO FABRICATED VEHICLES) */}
-        {(!liveHasData || vehicles.length === 0) && (
-          <div className="live-empty-overlay">
-            <span>
-              {!liveHasData
-                ? "AWAITING LIVE CORRIDOR STATE"
-                : "NO ACTIVE VEHICLES REPORTED"}
-            </span>
-          </div>
-        )}
       </div>
 
       {/* INLINE SELECTED NODE TELEMETRY BAR */}
-      {selectedVehicle ? (
+      {selectedVehicle && (
         <div className="selected-node-panel" aria-label="Selected Node panel">
           <div className="selected-node-header">
             <span className="eyebrow">NODE TELEMETRY</span>
@@ -925,7 +1033,10 @@ export default function ExpresswaySimulator({
             </div>
           </div>
 
-          <div className="vehicle-telemetry-bar">
+          <div
+            key={selectedVehicle.id}
+            className="vehicle-telemetry-bar telemetry-refresh"
+          >
             <div className="telemetry-item">
               <span>VEHICLE ID</span>
               <strong>{selectedVehicle.id}</strong>
@@ -941,11 +1052,10 @@ export default function ExpresswaySimulator({
             <div className="telemetry-item">
               <span>CURRENT SPEED</span>
               <strong>
-                {selectedVehicle.hasRawSpeed === false
-                  ? "—"
-                  : `${Math.round(
-                      selectedVehicle.effectiveSpeedKmh ?? selectedVehicle.speedKmh
-                    )} km/h`}
+                {Math.round(
+                  selectedVehicle.effectiveSpeedKmh ?? selectedVehicle.speedKmh
+                )}{" "}
+                km/h
               </strong>
             </div>
             <div className="telemetry-item">
@@ -963,15 +1073,6 @@ export default function ExpresswaySimulator({
                 {selectedVehicle.state}
               </strong>
             </div>
-          </div>
-        </div>
-      ) : (
-        <div className="selected-node-panel">
-          <div className="selected-node-header">
-            <span className="eyebrow">NODE TELEMETRY</span>
-            <span className="inspector-empty">
-              No live node selected — awaiting backend state.
-            </span>
           </div>
         </div>
       )}

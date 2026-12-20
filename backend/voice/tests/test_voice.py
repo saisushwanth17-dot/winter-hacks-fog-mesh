@@ -363,3 +363,139 @@ def test_lambda_handler_polly_failure_returns_500_with_cors(
     _assert_cors_headers(response["headers"])
     body = json.loads(response["body"])
     assert body["error"] == "Failed to synthesize voice alert."
+
+
+def test_polly_runtime_status_and_error_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify safe non-secret diagnostics, real STS auth verification, and non-fallback auth handling."""
+    from botocore.exceptions import NoCredentialsError
+
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
+    monkeypatch.setattr(polly_service, "has_aws_credentials", lambda: False)
+
+    status = polly_service.get_polly_runtime_status(verify_auth=True)
+    assert status["mode"] == "unavailable"
+    assert status["authenticated"] is False
+    assert status["reason"] == "aws_credentials_missing"
+    assert status["region"] == "ap-south-1"
+    assert status["voiceId"] == "Kajal"
+    assert status["engine"] == "neural"
+    assert "en-IN" in status["languages"] and "hi-IN" in status["languages"]
+
+    monkeypatch.setattr(polly_service, "has_aws_credentials", lambda: True)
+    unverified = polly_service.get_polly_runtime_status(verify_auth=False)
+    assert unverified["mode"] == "unverified"
+    assert unverified["authenticated"] is False
+
+    monkeypatch.setattr(polly_service, "verify_aws_auth", lambda region=None: (True, None))
+    connected = polly_service.get_polly_runtime_status(verify_auth=True)
+    assert connected["mode"] == "connected"
+    assert connected["authenticated"] is True
+    assert connected["reason"] is None
+
+    monkeypatch.setattr(
+        polly_service, "verify_aws_auth", lambda region=None: (False, "aws_access_denied")
+    )
+    auth_err = polly_service.get_polly_runtime_status(verify_auth=True)
+    assert auth_err["mode"] == "error"
+    assert auth_err["authenticated"] is False
+    assert auth_err["reason"] == "aws_access_denied"
+
+    # NoCredentialsError must return 503 aws_credentials_missing
+    code, err_id, msg = polly_service.classify_polly_error(NoCredentialsError())
+    assert code == 503
+    assert err_id == "aws_credentials_missing"
+    assert "AWS credentials" in msg
+
+    # AccessDenied must NOT fall back from Kajal neural to Aditi standard
+    class AccessDeniedPollyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def synthesize_speech(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            raise ClientError(
+                {"Error": {"Code": "AccessDeniedException", "Message": "Denied"}},
+                "SynthesizeSpeech",
+            )
+
+    denied_client = AccessDeniedPollyClient()
+    with pytest.raises(ClientError):
+        polly_service.synthesize_voice_alert(
+            corridor_id="yamuna-expressway",
+            geohash="ttnf2g",
+            state="PILEUP_RISK",
+            language="hi-IN",
+            distance_meters=400,
+            recommended_speed_kmph=25,
+            polly_client=denied_client,
+            force_mock=False,
+        )
+    assert denied_client.calls == 1
+    code, err_id, _ = polly_service.classify_polly_error(
+        ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "Denied"}},
+            "SynthesizeSpeech",
+        )
+    )
+    assert code == 503
+    assert err_id == "aws_access_denied"
+
+
+def test_dynamic_announcement_text_escapes_ssml_and_isolates_cache() -> None:
+    """Dynamic EN/HI text uses Kajal Neural SSML safely and caches by text digest."""
+    fake_client = FakePollyClient()
+
+    en_res = polly_service.synthesize_voice_alert(
+        corridor_id="yamuna-expressway",
+        geohash="ttnf8v",
+        state="PILEUP_RISK",
+        language="en-IN",
+        distance_meters=20,
+        recommended_speed_kmph=25,
+        polly_client=fake_client,
+        force_mock=False,
+        announcement_text="Alert <test> & slow to 25 km/h.",
+    )
+    hi_res = polly_service.synthesize_voice_alert(
+        corridor_id="yamuna-expressway",
+        geohash="ttnf8v",
+        state="PILEUP_RISK",
+        language="hi-IN",
+        distance_meters=20,
+        recommended_speed_kmph=25,
+        polly_client=fake_client,
+        force_mock=False,
+        announcement_text="चेतावनी। गति 25 किमी/घंटा रखें।",
+    )
+
+    assert en_res["voiceId"] == "Kajal" and en_res["cached"] is False
+    assert hi_res["voiceId"] == "Kajal" and hi_res["cached"] is False
+    assert len(fake_client.calls) == 2
+    assert fake_client.calls[0]["LanguageCode"] == "en-IN"
+    assert fake_client.calls[0]["Engine"] == "neural"
+    assert "&lt;test&gt; &amp;" in fake_client.calls[0]["Text"]
+    assert ET.fromstring(fake_client.calls[0]["Text"]).tag == "speak"
+    assert fake_client.calls[1]["LanguageCode"] == "hi-IN"
+    assert fake_client.calls[1]["Engine"] == "neural"
+    assert ET.fromstring(fake_client.calls[1]["Text"]).tag == "speak"
+
+
+def test_force_mock_does_not_mutate_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thread-safe force_mock overrides MOCK_POLLY without changing os.environ."""
+    import os
+
+    monkeypatch.delenv("MOCK_POLLY", raising=False)
+    result = polly_service.synthesize_voice_alert(
+        corridor_id="yamuna-expressway",
+        geohash="ttnf2g",
+        state="PILEUP_RISK",
+        language="hi-IN",
+        distance_meters=200,
+        recommended_speed_kmph=25,
+        force_mock=True,
+    )
+    assert result["voiceId"] == "Kajal"
+    assert "MOCK_POLLY" not in os.environ
