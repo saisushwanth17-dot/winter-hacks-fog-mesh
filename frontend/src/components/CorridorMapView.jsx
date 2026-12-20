@@ -447,7 +447,7 @@ export default function CorridorMapView({
             <div className="nav-turn-copy">
               <strong>{navBannerText}</strong>
               <span>
-                {destination ? `To ${destination.name}` : corridor.name}
+                {destination ? `To ${destination.name}` : "Live Route"}
               </span>
             </div>
           </div>
@@ -463,7 +463,7 @@ export default function CorridorMapView({
                 ⌕
               </span>
               <span className="map-search-text">
-                {destination ? `To: ${destination.name}` : `${corridor.name} · ${corridor.subtitle}`}
+                {destination ? `To: ${destination.name}` : "Search destination or corridor"}
               </span>
               <span className={`map-gps-pill gps-${gpsStatus.toLowerCase()}`}>
                 {gpsStatus === "LIVE" ? "● LIVE GPS" : "CORRIDOR"}
@@ -504,7 +504,12 @@ export default function CorridorMapView({
           </span>
           <div>
             <strong className="callout-title">
-              {gpsStatus === "LIVE" ? "Your GPS Route" : corridor.name} · KM {kmMarker}
+              {gpsStatus === "LIVE"
+                ? "Your GPS Route"
+                : destination
+                  ? destination.name
+                  : "Live Route"}{" "}
+              · KM {kmMarker}
               {routeData?.distanceKm ? ` · ${routeData.distanceKm} km` : ""}
             </strong>
             <span className={`callout-metric tone-${densityTone}`}>
