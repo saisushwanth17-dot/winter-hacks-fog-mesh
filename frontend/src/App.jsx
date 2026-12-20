@@ -4,6 +4,14 @@ import AwsPipelineStrip from "./components/AwsPipelineStrip";
 import ConsensusSparkline from "./components/ConsensusSparkline";
 import DriverAudioHud from "./components/DriverAudioHud";
 import ExpresswaySimulator from "./components/ExpresswaySimulator";
+import NotificationHistory from "./components/NotificationHistory";
+import NotificationSettings from "./components/NotificationSettings";
+import {
+  clearNotificationHistory,
+  isStandalonePwa,
+  readNotificationHistory,
+} from "./services/pushNotificationService";
+import { registerZeroVisServiceWorker } from "./services/serviceWorkerRegistration";
 import {
   CORRIDOR_TELEMETRY_ORIGIN,
   DEFAULT_CORRIDOR_ID,
@@ -116,6 +124,9 @@ function App() {
   const [displaySpeed, setDisplaySpeed] = useState(90);
   const displaySpeedRef = useRef(90);
   const [copiedArn, setCopiedArn] = useState(false);
+  const [notificationHistory, setNotificationHistory] = useState([]);
+  const [installPromptEvent, setInstallPromptEvent] = useState(null);
+  const [standaloneMode, setStandaloneMode] = useState(() => isStandalonePwa());
 
   const eventSeqRef = useRef(2);
   const scenarioRunRef = useRef(0);
@@ -187,6 +198,41 @@ function App() {
       cancelled = true;
     };
   }, [triggerPulses]);
+
+  useEffect(() => {
+    void registerZeroVisServiceWorker();
+    void readNotificationHistory().then(setNotificationHistory);
+
+    const handleBeforeInstall = (e) => {
+      e.preventDefault();
+      setInstallPromptEvent(e);
+    };
+    const handleAppInstalled = () => {
+      setInstallPromptEvent(null);
+      setStandaloneMode(true);
+    };
+    const handleSwMessage = (event) => {
+      const msg = event && event.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "ZEROVIS_PUSH_RECEIVED") {
+        void readNotificationHistory().then(setNotificationHistory);
+      }
+    };
+
+    window.addEventListener("beforeinstallprompt", handleBeforeInstall);
+    window.addEventListener("appinstalled", handleAppInstalled);
+    if (navigator.serviceWorker && typeof navigator.serviceWorker.addEventListener === "function") {
+      navigator.serviceWorker.addEventListener("message", handleSwMessage);
+    }
+
+    return () => {
+      window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+      window.removeEventListener("appinstalled", handleAppInstalled);
+      if (navigator.serviceWorker && typeof navigator.serviceWorker.removeEventListener === "function") {
+        navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+      }
+    };
+  }, []);
 
   // Spring/lerp transition for hero safe speed readout (90 -> 45 -> 25)
   useEffect(() => {
@@ -267,7 +313,23 @@ function App() {
     appendEvents(localEvents);
 
     try {
-      await resetCorridor(DEFAULT_CORRIDOR_ID);
+      try {
+        await resetCorridor(DEFAULT_CORRIDOR_ID);
+      } catch (resetErr) {
+        if (resetErr?.status === 401 || resetErr?.status === 403) {
+          appendEvents([
+            {
+              seq: eventSeqRef.current,
+              type: "clear",
+              title: "Reset Protected (Auth Required)",
+              detail:
+                "Corridor reset skipped without operator token; existing server hazard state remains active until reset or 180s decay.",
+            },
+          ]);
+        } else {
+          throw resetErr;
+        }
+      }
       if (scenarioRunRef.current !== runId) return;
 
       if (key === "NORMAL") {
@@ -779,6 +841,22 @@ function App() {
             </button>
           </div>
         </aside>
+      </section>
+
+      <section className="proactive-grid" aria-label="Proactive hazard notifications">
+        <NotificationSettings
+          onHistoryUpdated={setNotificationHistory}
+          installPromptEvent={installPromptEvent}
+          isStandalone={standaloneMode}
+          onClearInstallPrompt={() => setInstallPromptEvent(null)}
+          initialCorridorId={DEFAULT_CORRIDOR_ID}
+        />
+        <NotificationHistory
+          records={notificationHistory}
+          onClearHistory={() => {
+            void clearNotificationHistory().then(() => setNotificationHistory([]));
+          }}
+        />
       </section>
 
       <footer className="footer">

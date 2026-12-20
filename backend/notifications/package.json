@@ -1,0 +1,20 @@
+{
+  "name": "zerovis-notifications",
+  "version": "1.0.0",
+  "description": "ZeroVis Stage N2B proactive hazard notification subscription API and Web Push dispatcher",
+  "main": "subscriptionHandler.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.750.0",
+    "@aws-sdk/client-ssm": "^3.750.0",
+    "@aws-sdk/lib-dynamodb": "^3.750.0",
+    "web-push": "4.0.0"
+  },
+  "license": "MIT"
+}

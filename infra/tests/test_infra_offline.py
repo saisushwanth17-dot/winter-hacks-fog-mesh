@@ -104,7 +104,17 @@ def test_template_top_level_and_parameters() -> None:
     assert "ZeroVis" in tpl["Description"]
 
     params = tpl["Parameters"]
-    assert params["AmplifyOrigin"]["Default"] == "*"
+    assert params["AmplifyOrigin"]["Default"] == "http://localhost:5173"
+    assert params["AllowLocalhostCors"]["Default"] == "false"
+    assert set(params["AllowLocalhostCors"]["AllowedValues"]) == {"true", "false"}
+    assert "UseDualCorsOrigins" in tpl.get("Conditions", {})
+    assert params["NotificationsEnabled"]["Default"] == "false"
+    assert set(params["NotificationsEnabled"]["AllowedValues"]) == {"true", "false"}
+    assert params["ResetAuthToken"]["NoEcho"] is True
+    assert params["TelemetryIngestToken"]["NoEcho"] is True
+    assert params["MockWebPush"]["Default"] == "false"
+    assert set(params["MockWebPush"]["AllowedValues"]) == {"true", "false"}
+    assert params["VapidPrivateKeyParameter"]["Default"] == "/zerovis/notifications/vapid-private-key"
     assert params["MockPolly"]["Default"] == "false"
     assert set(params["MockPolly"]["AllowedValues"]) == {"true", "false"}
     assert params["LogRetentionDays"]["Default"] == 14
@@ -145,6 +155,23 @@ def test_dynamodb_schemas_and_ttl() -> None:
     assert "GlobalSecondaryIndexes" not in s_props
     assert "TableName" not in s_props
 
+    subs = resources["PushSubscriptionsTable"]
+    assert subs["Type"] == "AWS::DynamoDB::Table"
+    sub_props = subs["Properties"]
+    assert sub_props["BillingMode"] == "PAY_PER_REQUEST"
+    assert sub_props["TimeToLiveSpecification"] == {"AttributeName": "expiresAt", "Enabled": True}
+    assert sub_props["GlobalSecondaryIndexes"][0]["IndexName"] == "CorridorSubscribersIndex"
+    assert sub_props["GlobalSecondaryIndexes"][0]["KeySchema"] == [
+        {"AttributeName": "GSI1PK", "KeyType": "HASH"},
+        {"AttributeName": "GSI1SK", "KeyType": "RANGE"},
+    ]
+
+    deliv = resources["NotificationDeliveryRecordsTable"]
+    assert deliv["Type"] == "AWS::DynamoDB::Table"
+    d_props = deliv["Properties"]
+    assert d_props["BillingMode"] == "PAY_PER_REQUEST"
+    assert d_props["TimeToLiveSpecification"] == {"AttributeName": "expiresAt", "Enabled": True}
+
 
 def test_http_api_cors_throttling_and_routes() -> None:
     tpl = _load_template()
@@ -159,8 +186,21 @@ def test_http_api_cors_throttling_and_routes() -> None:
     cors = props["CorsConfiguration"]
     assert "GET" in cors["AllowMethods"]
     assert "POST" in cors["AllowMethods"]
+    assert "PATCH" in cors["AllowMethods"]
+    assert "DELETE" in cors["AllowMethods"]
     assert "OPTIONS" in cors["AllowMethods"]
-    assert "*" in cors["AllowOrigins"]
+    allow_origins = cors["AllowOrigins"]
+    if isinstance(allow_origins, _CfnTag):
+        assert allow_origins.tag == "If"
+        assert allow_origins.value[0] == "UseDualCorsOrigins"
+        assert "http://localhost:5173" in allow_origins.value[1]
+        assert "*" not in str(allow_origins.value)
+    else:
+        assert "http://localhost:5173" in allow_origins
+        assert "*" not in allow_origins
+    assert "X-Reset-Token" in cors["AllowHeaders"]
+    assert "X-Telemetry-Ingest-Token" in cors["AllowHeaders"]
+    assert "X-Subscription-Token" in cors["AllowHeaders"]
 
     observed_routes: set[tuple[str, str]] = set()
     for res_body in resources.values():
@@ -177,6 +217,11 @@ def test_http_api_cors_throttling_and_routes() -> None:
         ("GET", "/corridor/{corridorId}/state"),
         ("POST", "/corridor/{corridorId}/reset"),
         ("POST", "/voice/alert"),
+        ("GET", "/notifications/config"),
+        ("POST", "/notifications/subscriptions"),
+        ("GET", "/notifications/subscriptions/{subscriptionId}"),
+        ("PATCH", "/notifications/subscriptions/{subscriptionId}"),
+        ("DELETE", "/notifications/subscriptions/{subscriptionId}"),
     }
 
 
@@ -220,11 +265,16 @@ def test_consensus_and_state_lambdas_packaging_env_iam_and_logs() -> None:
         "dynamodb:PutItem",
         "dynamodb:Query",
         "dynamodb:GetItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:ConditionCheckItem",
+        "ssm:GetParameter",
         "states:StartExecution",
     }
+    assert t_env["NOTIFICATIONS_ENABLED"].value == "NotificationsEnabled"
+    assert t_env["TELEMETRY_INGEST_TOKEN"].value == "TelemetryIngestToken"
     for s in t_stmts:
         assert s["Effect"] == "Allow"
-        assert isinstance(s["Resource"], _CfnTag) and s["Resource"].tag in {"GetAtt", "Ref"}
+        assert isinstance(s["Resource"], _CfnTag) and s["Resource"].tag in {"GetAtt", "Ref", "Sub"}
 
     # CorridorStateFunction
     st = resources["CorridorStateFunction"]
@@ -250,8 +300,9 @@ def test_consensus_and_state_lambdas_packaging_env_iam_and_logs() -> None:
     assert r_props["Handler"] == "consensus.handler.reset_corridor_handler"
     r_env = r_props["Environment"]["Variables"]
     assert "ALLOWED_RESET_CORRIDORS" in r_env
+    assert "RESET_AUTH_TOKEN" in r_env
     r_actions = {act for s in r_props["Policies"][0]["Statement"] for act in s["Action"]}
-    assert {"dynamodb:Query", "dynamodb:BatchWriteItem", "dynamodb:DeleteItem"}.issubset(r_actions)
+    assert {"dynamodb:Query", "dynamodb:UpdateItem", "dynamodb:BatchWriteItem", "dynamodb:DeleteItem"}.issubset(r_actions)
 
     # Log group name consistency
     assert resources["TelemetryLogGroup"]["Properties"]["LogGroupName"].value == "/aws/lambda/${AWS::StackName}-telemetry"
@@ -351,6 +402,10 @@ def test_no_circular_dependencies_and_valid_outputs() -> None:
         "CorridorStateFunctionName",
         "CorridorResetFunctionName",
         "VoiceAlertFunctionName",
+        "PushSubscriptionsTableName",
+        "NotificationDeliveryRecordsTableName",
+        "NotificationSubscriptionFunctionName",
+        "NotificationDispatcherFunctionName",
     ):
         assert req_out in outputs
 
@@ -362,7 +417,54 @@ def test_no_circular_dependencies_and_valid_outputs() -> None:
     sm_props = resources["FogEscalationStateMachine"]["Properties"]
     assert sm_props["Type"] == "STANDARD"
     assert sm_props["DefinitionUri"] == "statemachine/fog_escalation.asl.json"
+    assert "NotificationDispatcherFunctionArn" in sm_props["DefinitionSubstitutions"]
+    assert "NotificationsEnabled" in sm_props["DefinitionSubstitutions"]
     assert "CorridorResetFunction" in resources
+
+
+def test_notification_lambdas_packaging_env_iam_and_logs() -> None:
+    tpl = _load_template()
+    resources = tpl["Resources"]
+
+    sub_fn = resources["NotificationSubscriptionFunction"]
+    sub_props = sub_fn["Properties"]
+    assert sub_props["Runtime"] == "nodejs22.x"
+    assert sub_props["CodeUri"] == "../backend/notifications/"
+    assert sub_props["Handler"] == "subscriptionHandler.lambdaHandler"
+    assert "NotificationSubscriptionLogGroup" in sub_fn.get("DependsOn", [])
+    sub_dir = (INFRA_DIR / sub_props["CodeUri"]).resolve()
+    assert (sub_dir / "subscriptionHandler.js").is_file()
+    assert (sub_dir / "package.json").is_file()
+    assert (sub_dir / "package-lock.json").is_file()
+
+    disp_fn = resources["NotificationDispatcherFunction"]
+    disp_props = disp_fn["Properties"]
+    assert disp_props["Runtime"] == "nodejs22.x"
+    assert disp_props["CodeUri"] == "../backend/notifications/"
+    assert disp_props["Handler"] == "dispatcherHandler.lambdaHandler"
+    assert "NotificationDispatcherLogGroup" in disp_fn.get("DependsOn", [])
+    assert (sub_dir / "dispatcherHandler.js").is_file()
+
+    disp_actions = {
+        act for s in disp_props["Policies"][0]["Statement"] for act in s["Action"]
+    }
+    assert {
+        "dynamodb:Query",
+        "dynamodb:GetItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "ssm:GetParameter",
+    }.issubset(disp_actions)
+    for stmt in disp_props["Policies"][0]["Statement"]:
+        assert stmt["Resource"] != "*"
+
+    sm_actions = {
+        act
+        for s in resources["FogEscalationStateMachine"]["Properties"]["Policies"][0]["Statement"]
+        for act in s["Action"]
+    }
+    assert "lambda:InvokeFunction" in sm_actions
 
 
 def test_asl_structure_transitions_and_error_handling() -> None:
@@ -398,8 +500,28 @@ def test_asl_structure_transitions_and_error_handling() -> None:
         "activeVehicles",
         "recommendedSpeedKmph",
         "timestampMs",
+        "eventId",
+        "stateVersion",
+        "transitionVersion",
+        "resetGeneration",
+        "expiresAtMs",
+        "simulation",
+        "notificationEligible",
     ):
         assert f"$.{locked_field}" in eval_text
+
+    assert "StaleExecutionSkipped" in states
+    assert "RouteStateUpdateDomain" in states
+    assert "UpdateTrustedCorridorState" in states
+    assert "CheckNotificationsEnabledFlag" in states
+    assert "CheckNotificationEligibility" in states
+    assert "NotificationSkipped" in states
+    assert "DispatchHazardNotifications" in states
+    assert "NotificationDispatchFailed" in states
+    disp_state = states["DispatchHazardNotifications"]
+    assert disp_state["Resource"] == "arn:aws:states:::lambda:invoke"
+    assert disp_state["ResultPath"] == "$.notificationDispatchResult"
+    assert any("States.ALL" in c.get("ErrorEquals", []) for c in disp_state.get("Catch", []))
 
     terminal_states = {
         name for name, st in states.items() if st.get("Type") in {"Succeed", "Fail"} or st.get("End") is True
@@ -419,7 +541,11 @@ def test_asl_structure_transitions_and_error_handling() -> None:
 
     upd = states["UpdateCorridorState"]
     assert upd["Resource"] == "arn:aws:states:::dynamodb:updateItem"
-    assert "attribute_exists(PK)" in upd["Parameters"]["ConditionExpression"]
+    cond_expr = upd["Parameters"]["ConditionExpression"]
+    assert "attribute_exists(PK)" in cond_expr
+    assert "transitionVersion = :tver" in cond_expr
+    assert "resetGeneration = :gen" in cond_expr
+    assert "lastUpdatedMs" not in upd["Parameters"]["UpdateExpression"]
     retry_errors = {err for r in upd.get("Retry", []) for err in r.get("ErrorEquals", [])}
     assert "DynamoDB.ConditionalCheckFailedException" not in retry_errors
     assert "States.ALL" not in retry_errors

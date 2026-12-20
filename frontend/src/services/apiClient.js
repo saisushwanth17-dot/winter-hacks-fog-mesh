@@ -31,7 +31,9 @@ async function requestJson(path, options = {}, timeoutMs = 6000) {
 
     if (!response.ok) {
       const msg = data?.error || data?.detail || `HTTP ${response.status}`;
-      throw new Error(msg);
+      const error = new Error(msg);
+      error.status = response.status;
+      throw error;
     }
 
     return data;
@@ -57,11 +59,13 @@ export function getCorridorState(corridorId = "yamuna-expressway") {
   });
 }
 
-export function resetCorridor(corridorId = "yamuna-expressway") {
+export function resetCorridor(corridorId = "yamuna-expressway", resetToken = "") {
+  const headers = resetToken ? { "X-Reset-Token": resetToken } : {};
   return requestJson(
     `/corridor/${encodeURIComponent(corridorId)}/reset`,
     {
       method: "POST",
+      headers,
     },
     5000
   );
