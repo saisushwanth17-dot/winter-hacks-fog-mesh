@@ -1,153 +1,212 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 import DriverAudioHud from "./components/DriverAudioHud";
 import ExpresswaySimulator from "./components/ExpresswaySimulator";
+import { RISK_LEVELS } from "./data/corridorConfig";
 import {
-  RISK_LEVELS,
-  createSimulationState,
-  stepSimulationState,
-} from "./data/demoScenarios";
+  getCorridorState,
+  getDefaultCorridorId,
+  isApiConfigured,
+  postVoiceAlert,
+  resetCorridor,
+} from "./services/corridorApiService";
+import {
+  adaptCorridorStateResponse,
+  createEmptyLiveState,
+  deriveLiveTransitionEvents,
+} from "./services/corridorStateAdapter";
 
-function buildScenarioEvents(prevState, nextState, nextSeqStart) {
-  const events = [];
-  let seq = nextSeqStart;
-
-  if (nextState.scenario === "SINGLE VEHICLE") {
-    const parked = nextState.vehicles[0];
-    events.push({
-      seq: seq++,
-      type: "stopped",
-      title: "Vehicle stopped.",
-      detail: `${parked?.id || "V-204"} · #${nextState.activeGeohash}`,
-    });
-    if (nextState.falsePositiveSuppressed) {
-      events.push({
-        seq: seq++,
-        type: "suppressed",
-        title: "False positive suppressed.",
-        detail: "Corridor CLEAR",
-      });
-    }
-  } else if (nextState.scenario === "BLACK FOG CONVOY") {
-    events.push({
-      seq: seq++,
-      type: "detected",
-      title: "Vehicle detected.",
-      detail: `${nextState.vehicles.length} convoy nodes`,
-    });
-    if (prevState.risk !== nextState.risk) {
-      events.push({
-        seq: seq++,
-        type: "risk",
-        title: "Corridor risk changed.",
-        detail: `${prevState.risk} → ${nextState.risk}`,
-      });
-    }
-  } else {
-    if (prevState.risk !== nextState.risk) {
-      events.push({
-        seq: seq++,
-        type: "risk",
-        title: "Corridor risk changed.",
-        detail: `${prevState.risk} → ${nextState.risk}`,
-      });
-    }
-    events.push({
-      seq: seq++,
-      type: "detected",
-      title: "Vehicle detected.",
-      detail: `${nextState.vehicles.length} nominal nodes`,
-    });
-  }
-
-  return events;
-}
+const LIVE_POLL_INTERVAL_MS = 3000;
 
 function App() {
-  const [simulation, setSimulation] = useState(() =>
-    createSimulationState("NORMAL")
+  const defaultCorridorId = getDefaultCorridorId();
+  const [corridorId] = useState(defaultCorridorId);
+
+  const [liveState, setLiveState] = useState(() =>
+    createEmptyLiveState(defaultCorridorId)
   );
+  const [apiStatus, setApiStatus] = useState(() =>
+    isApiConfigured() ? "connecting" : "unconfigured"
+  );
+  const [apiError, setApiError] = useState(() =>
+    isApiConfigured()
+      ? null
+      : "VITE_API_BASE_URL is not configured. Awaiting backend connection."
+  );
+  const [latencyMs, setLatencyMs] = useState(null);
+  const [isResetting, setIsResetting] = useState(false);
+  const [voiceRequestState, setVoiceRequestState] = useState("idle");
+  const [voiceError, setVoiceError] = useState(null);
+
   const [armed, setArmed] = useState(false);
   const [language, setLanguage] = useState("EN");
-  const eventSeqRef = useRef(2);
-  const [eventTimeline, setEventTimeline] = useState([
-    {
-      seq: 1,
-      type: "detected",
-      title: "Vehicle detected.",
-      detail: "3 nominal nodes",
-    },
-  ]);
 
-  useEffect(() => {
-    let frameId;
-    let lastTime = performance.now();
-    const tick = (now) => {
-      const dtScale = Math.min(2.5, (now - lastTime) / 33.33);
-      lastTime = now;
-      setSimulation((prev) => stepSimulationState(prev, dtScale));
-      frameId = requestAnimationFrame(tick);
-    };
-    frameId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frameId);
-  }, []);
+  const eventSeqRef = useRef(1);
+  const liveStateRef = useRef(liveState);
+  liveStateRef.current = liveState;
 
-  const appendEvents = (newEvents) => {
+  const [eventTimeline, setEventTimeline] = useState([]);
+
+  const appendEvents = useCallback((newEvents) => {
     if (!newEvents.length) return;
     eventSeqRef.current += newEvents.length;
-    setEventTimeline((prev) => [...newEvents.reverse(), ...prev].slice(0, 4));
-  };
-
-  const applyScenario = (key) => {
-    const nextState = createSimulationState(key);
-    const newEvents = buildScenarioEvents(
-      simulation,
-      nextState,
-      eventSeqRef.current
+    setEventTimeline((prev) =>
+      [...newEvents.slice().reverse(), ...prev].slice(0, 4)
     );
-    setSimulation(nextState);
-    appendEvents(newEvents);
-  };
+  }, []);
 
-  const handleSelectVehicle = (vehicleId) =>
-    setSimulation((prev) => ({ ...prev, selectedVehicleId: vehicleId }));
+  const fetchLiveCorridorState = useCallback(
+    async (signal) => {
+      if (!isApiConfigured()) {
+        setApiStatus("unconfigured");
+        setApiError(
+          "VITE_API_BASE_URL is not configured. Awaiting backend connection."
+        );
+        return;
+      }
+
+      try {
+        const res = await getCorridorState(corridorId, { signal });
+        const adapted = adaptCorridorStateResponse(
+          res.data,
+          corridorId,
+          liveStateRef.current
+        );
+        const transitionEvents = deriveLiveTransitionEvents(
+          liveStateRef.current,
+          adapted,
+          eventSeqRef.current
+        );
+        setLiveState(adapted);
+        setLatencyMs(res.latencyMs);
+        setApiStatus("connected");
+        setApiError(null);
+        if (transitionEvents.length > 0) {
+          appendEvents(transitionEvents);
+        }
+      } catch (err) {
+        if (err?.code === "ABORTED") return;
+        setApiStatus("error");
+        setApiError(err?.message || "Failed to fetch live corridor state.");
+      }
+    },
+    [corridorId, appendEvents]
+  );
+
+  // Poll GET /corridor/{corridorId}/state when VITE_API_BASE_URL is configured
+  useEffect(() => {
+    if (!isApiConfigured()) return;
+    const controller = new AbortController();
+    fetchLiveCorridorState(controller.signal);
+
+    const intervalId = window.setInterval(() => {
+      fetchLiveCorridorState(controller.signal);
+    }, LIVE_POLL_INTERVAL_MS);
+
+    return () => {
+      clearInterval(intervalId);
+      controller.abort();
+    };
+  }, [fetchLiveCorridorState]);
+
+  const handleSelectVehicle = (vehicleId) => {
+    setLiveState((prev) => ({ ...prev, selectedVehicleId: vehicleId }));
+  };
 
   const handleToggleArm = () => {
     setArmed((prev) => {
       const nextArmed = !prev;
       if (nextArmed) {
+        setVoiceError(null);
         appendEvents([
           {
+            id: `audio-${eventSeqRef.current}`,
             seq: eventSeqRef.current,
             type: "audio",
             title: "Audio advisory activated.",
-            detail: `${language === "EN" ? "en-IN" : "hi-IN"} · ${simulation.risk}`,
+            detail: `${language === "EN" ? "en-IN" : "hi-IN"} · ${liveStateRef.current.risk}`,
           },
         ]);
+      } else {
+        setVoiceRequestState("idle");
+        setVoiceError(null);
       }
       return nextArmed;
     });
   };
 
+  const handleRequestVoiceAlert = useCallback(
+    async (payload) => {
+      setVoiceRequestState("fetching");
+      setVoiceError(null);
+      try {
+        const res = await postVoiceAlert({
+          corridorId,
+          ...payload,
+        });
+        setLatencyMs(res.latencyMs);
+        setVoiceRequestState("playing");
+        appendEvents([
+          {
+            id: `voice-${eventSeqRef.current}`,
+            seq: eventSeqRef.current,
+            type: "audio",
+            title: "Audio advisory activated.",
+            detail: `POST /voice/alert · ${payload.language || language}`,
+          },
+        ]);
+        return res.data;
+      } catch (err) {
+        setVoiceRequestState("error");
+        setVoiceError(err?.message || "POST /voice/alert failed.");
+        throw err;
+      }
+    },
+    [corridorId, language, appendEvents]
+  );
+
+  const handleResetCorridor = async () => {
+    setIsResetting(true);
+    setApiError(null);
+    try {
+      const res = await resetCorridor(corridorId);
+      setLatencyMs(res.latencyMs);
+      await fetchLiveCorridorState();
+    } catch (err) {
+      setApiStatus(isApiConfigured() ? "error" : "unconfigured");
+      setApiError(err?.message || "POST /corridor/{id}/reset failed.");
+    } finally {
+      setIsResetting(false);
+    }
+  };
+
   const {
-    scenario,
     risk,
     vehicles,
     visibilityMeters,
     recommendedSpeedKmh,
     activeGeohash,
-  } = simulation;
+  } = liveState;
 
   const riskInfo = RISK_LEVELS[risk] || RISK_LEVELS.CLEAR;
-  const statusLabel =
-    risk === "PILEUP_RISK"
+  const statusLabel = !liveState.hasLiveData
+    ? "AWAITING API"
+    : risk === "PILEUP_RISK"
       ? "PILE-UP RISK"
       : risk === "PATCHY_FOG"
         ? "PATCHY FOG"
         : "NOMINAL";
 
-  const speedPct = Math.min(100, Math.round((recommendedSpeedKmh / 100) * 100));
-  const decelDelta = Math.max(0, 80 - recommendedSpeedKmh);
+  const speedDisplay =
+    typeof recommendedSpeedKmh === "number" ? recommendedSpeedKmh : "—";
+  const speedPct =
+    typeof recommendedSpeedKmh === "number"
+      ? Math.min(100, Math.round((recommendedSpeedKmh / 100) * 100))
+      : 0;
+  const decelDelta =
+    typeof recommendedSpeedKmh === "number"
+      ? Math.max(0, 80 - recommendedSpeedKmh)
+      : 0;
 
   return (
     <main className={`dashboard zerovis-dashboard state-${risk.toLowerCase()}`}>
@@ -164,16 +223,25 @@ function App() {
         </div>
 
         <div className="command-right">
-          <span className="sim-badge">
+          <span className={`live-indicator-badge status-${apiStatus}`}>
             <i className="sim-dot" />
-            <span>SIMULATION</span>
+            <span>
+              {apiStatus === "connected"
+                ? "LIVE API"
+                : apiStatus === "connecting"
+                  ? "CONNECTING"
+                  : apiStatus === "error"
+                    ? "API ERROR"
+                    : "API UNSET"}
+            </span>
           </span>
           <button
             type="button"
             className="reset-icon"
-            onClick={() => applyScenario("NORMAL")}
+            onClick={handleResetCorridor}
+            disabled={isResetting || !isApiConfigured()}
             aria-label="Reset corridor"
-            title="Reset corridor"
+            title="POST /corridor/{corridorId}/reset"
           >
             ↻
           </button>
@@ -184,7 +252,7 @@ function App() {
         <section className="mission-left">
           <div className="section-heading">
             <div>
-              <span className="section-kicker">CORRIDOR / DIGITAL TWIN</span>
+              <span className="section-kicker">LIVE API / {corridorId}</span>
               <h2>Expressway Digital Twin</h2>
             </div>
 
@@ -192,22 +260,34 @@ function App() {
               <div>
                 <span>VISIBILITY</span>
                 <strong>
-                  {visibilityMeters}
-                  <small>m</small>
+                  {typeof visibilityMeters === "number" ? (
+                    <>
+                      {visibilityMeters}
+                      <small>m</small>
+                    </>
+                  ) : (
+                    "—"
+                  )}
                 </strong>
               </div>
               <div>
                 <span>VEHICLES</span>
-                <strong>{vehicles.length.toString().padStart(2, "0")}</strong>
+                <strong>
+                  {!liveState.hasLiveData
+                    ? "—"
+                    : vehicles.length.toString().padStart(2, "0")}
+                </strong>
               </div>
               <div>
                 <span>ACTIVE CELL</span>
-                <strong className="mono">#{activeGeohash}</strong>
+                <strong className="mono">
+                  {activeGeohash ? `#${activeGeohash}` : "—"}
+                </strong>
               </div>
             </div>
           </div>
 
-          {simulation.falsePositiveSuppressed && (
+          {liveState.falsePositiveSuppressed && (
             <div className="suppression-banner">
               <i />
               <span>
@@ -217,60 +297,69 @@ function App() {
             </div>
           )}
 
+          {apiError && (
+            <div className="live-error-strip" role="alert">
+              <span>{apiError}</span>
+              {isApiConfigured() && (
+                <button
+                  type="button"
+                  className="node-chip"
+                  onClick={() => fetchLiveCorridorState()}
+                >
+                  RETRY
+                </button>
+              )}
+            </div>
+          )}
+
           <ExpresswaySimulator
-            simulation={simulation}
+            simulation={liveState}
             onSelectVehicle={handleSelectVehicle}
+            liveHasData={liveState.hasLiveData}
           />
 
           <div className="tactical-dock">
-            <div className="event-timeline" aria-label="Simulator event timeline">
+            <div className="event-timeline" aria-label="Corridor event timeline">
               <span className="timeline-label">EVENT LOG</span>
               <div className="timeline-items">
-                {eventTimeline.map((evt) => (
-                  <div
-                    key={evt.seq}
-                    className={`timeline-item evt-${evt.type}`}
-                  >
-                    <code>#{String(evt.seq).padStart(2, "0")}</code>
-                    <strong>{evt.title}</strong>
-                    <span>{evt.detail}</span>
-                  </div>
-                ))}
+                {eventTimeline.length === 0 ? (
+                  <span className="inspector-empty">
+                    No live corridor events yet.
+                  </span>
+                ) : (
+                  eventTimeline.map((evt) => (
+                    <div
+                      key={evt.id || evt.seq}
+                      className={`timeline-item evt-${evt.type}`}
+                    >
+                      <code>#{String(evt.seq).padStart(2, "0")}</code>
+                      <strong>{evt.title}</strong>
+                      <span>{evt.detail}</span>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
 
-            <div className="scenario-buttons-grid">
+            <div className="live-dock-actions">
               <button
                 type="button"
-                className={`scenario-button ${
-                  scenario === "SINGLE VEHICLE" ? "active-warning" : ""
-                }`}
-                onClick={() => applyScenario("SINGLE VEHICLE")}
+                className="scenario-button"
+                disabled={!isApiConfigured()}
+                onClick={() => fetchLiveCorridorState()}
               >
-                <span>[01] SINGLE PARKED CAR</span>
-                <small>FALSE-POSITIVE SUPPRESSION</small>
+                <span>SYNC CORRIDOR STATE</span>
+                <small>GET /corridor/{corridorId}/state</small>
               </button>
 
               <button
                 type="button"
-                className={`scenario-button danger-button ${
-                  scenario === "BLACK FOG CONVOY" ? "active-danger" : ""
-                }`}
-                onClick={() => applyScenario("BLACK FOG CONVOY")}
+                className="scenario-button reset-button"
+                disabled={isResetting || !isApiConfigured()}
+                onClick={handleResetCorridor}
               >
-                <span>[02] BLACK-FOG CONVOY</span>
-                <small>PILEUP_RISK · 20 m · 20 km/h</small>
-              </button>
-
-              <button
-                type="button"
-                className={`scenario-button reset-button ${
-                  scenario === "NORMAL" ? "active-clear" : ""
-                }`}
-                onClick={() => applyScenario("NORMAL")}
-              >
-                <span>[03] RESET CORRIDOR</span>
-                <small>CLEAR · 500 m · 80 km/h</small>
+                <span>{isResetting ? "RESETTING..." : "RESET CORRIDOR"}</span>
+                <small>POST /corridor/{corridorId}/reset</small>
               </button>
             </div>
           </div>
@@ -293,16 +382,18 @@ function App() {
             <div className="speed-hero-top">
               <span>RECOMMENDED SAFE SPEED</span>
               <span className="speed-limit-ratio">
-                {decelDelta > 0
-                  ? `DECEL -${decelDelta} KM/H`
-                  : `${recommendedSpeedKmh} / 100 KM/H`}
+                {typeof recommendedSpeedKmh === "number"
+                  ? decelDelta > 0
+                    ? `DECEL -${decelDelta} KM/H`
+                    : `${recommendedSpeedKmh} / 100 KM/H`
+                  : "AWAITING DATA"}
               </span>
             </div>
             <div className="speed-hero-value">
               <strong
                 style={{ color: risk === "CLEAR" ? "#F8FAFC" : riskInfo.color }}
               >
-                {recommendedSpeedKmh}
+                {speedDisplay}
               </strong>
               <small>KM/H</small>
             </div>
@@ -333,18 +424,25 @@ function App() {
             language={language}
             onSelectLanguage={setLanguage}
             risk={risk}
-            scenario={scenario}
+            scenario="LIVE"
             recommendedSpeed={recommendedSpeedKmh}
             visibilityMeters={visibilityMeters}
             activeGeohash={activeGeohash}
+            onRequestVoiceAlert={handleRequestVoiceAlert}
+            voiceRequestState={voiceRequestState}
+            voiceError={voiceError}
           />
 
           <div className="aws-strip">
             <span>
-              VOICE ENGINE <b>POLLY / KAJAL NEURAL</b>
+              LATENCY{" "}
+              <b>{typeof latencyMs === "number" ? `${latencyMs} ms` : "—"}</b>
             </span>
             <span>
-              CORRIDOR <b>GEOHASH-6</b>
+              DDB KEY <b>{liveState.metadata?.ddbKey || "—"}</b>
+            </span>
+            <span>
+              SFN EXEC <b>{liveState.metadata?.sfnExecution || "—"}</b>
             </span>
           </div>
         </aside>

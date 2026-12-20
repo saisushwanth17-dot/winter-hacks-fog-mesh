@@ -176,7 +176,7 @@ export function buildPollySynthesizePayload({
       activeGeohash,
       recommendedSpeedKmh: recommendedSpeed,
       visibilityMeters,
-      source: "FRONTEND_DEMO_SIMULATION",
+      source: "LIVE_API",
     },
   };
 }
@@ -196,6 +196,7 @@ export class LocalDriverAudioPreview {
     this.speechTimeout = null;
     this.speakDelayTimeout = null;
     this.activeOscillators = [];
+    this.activeBufferSource = null;
     this.onStateChange = null;
   }
 
@@ -325,6 +326,61 @@ export class LocalDriverAudioPreview {
     this.speechTimeout = window.setTimeout(finishPlayback, 2400);
   }
 
+  /**
+   * Decodes and plays Base64-encoded audio returned by POST /voice/alert
+   * through the existing Web Audio AnalyserNode so the waveform reacts
+   * directly to real backend audio.
+   */
+  async playAudioBase64({ audioBase64, risk = "CLEAR", onStateChange }) {
+    if (!audioBase64 || typeof audioBase64 !== "string") {
+      throw new Error("Missing audioBase64 payload from /voice/alert");
+    }
+
+    this.stop();
+
+    this.activePlaybackId += 1;
+    const playbackId = this.activePlaybackId;
+    this.onStateChange = onStateChange || null;
+
+    const ctx = this.ensureAudioContext();
+    if (!ctx || !this.analyser) {
+      throw new Error("Web Audio API is unavailable in this browser.");
+    }
+
+    const base64Clean = audioBase64.includes(",")
+      ? audioBase64.split(",")[1]
+      : audioBase64;
+    const binary = atob(base64Clean);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+
+    const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+    if (this.activePlaybackId !== playbackId) {
+      return;
+    }
+
+    this.playAlertChime(risk);
+
+    const source = ctx.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(this.analyser);
+    this.activeBufferSource = source;
+
+    this.isSpeaking = true;
+    this.onStateChange?.(true);
+
+    source.onended = () => {
+      if (this.activePlaybackId !== playbackId) return;
+      this.activeBufferSource = null;
+      this.isSpeaking = false;
+      this.onStateChange?.(false);
+    };
+
+    source.start(0);
+  }
+
   clearTimers() {
     if (this.speechTimeout) {
       clearTimeout(this.speechTimeout);
@@ -348,6 +404,15 @@ export class LocalDriverAudioPreview {
       }
     });
     this.activeOscillators = [];
+
+    if (this.activeBufferSource) {
+      try {
+        this.activeBufferSource.stop();
+      } catch {
+        // Ignore already-stopped audio buffer sources
+      }
+      this.activeBufferSource = null;
+    }
 
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { RISK_LEVELS } from "../data/demoScenarios";
+import { RISK_LEVELS } from "../data/corridorConfig";
 import {
   LocalDriverAudioPreview,
   POLLY_VOICE_PROFILES,
@@ -19,6 +19,9 @@ export default function DriverAudioHud({
   recommendedSpeed,
   visibilityMeters,
   activeGeohash,
+  onRequestVoiceAlert,
+  voiceRequestState = "idle",
+  voiceError = null,
 }) {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [showPollyPayload, setShowPollyPayload] = useState(false);
@@ -40,9 +43,11 @@ export default function DriverAudioHud({
       getLocalizedWarning({
         risk,
         language,
-        activeGeohash,
-        recommendedSpeed,
-        visibilityMeters,
+        activeGeohash: activeGeohash || "—",
+        recommendedSpeed:
+          typeof recommendedSpeed === "number" ? recommendedSpeed : undefined,
+        visibilityMeters:
+          typeof visibilityMeters === "number" ? visibilityMeters : undefined,
       }),
     [risk, language, activeGeohash, recommendedSpeed, visibilityMeters]
   );
@@ -55,27 +60,44 @@ export default function DriverAudioHud({
         risk,
         scenario,
         language,
-        recommendedSpeed,
-        visibilityMeters,
-        activeGeohash,
+        recommendedSpeed:
+          typeof recommendedSpeed === "number" ? recommendedSpeed : 80,
+        visibilityMeters:
+          typeof visibilityMeters === "number" ? visibilityMeters : 500,
+        activeGeohash: activeGeohash || "ttnf8v",
       }),
     [risk, scenario, language, recommendedSpeed, visibilityMeters, activeGeohash]
   );
 
-  const triggerLocalVoicePreview = () => {
+  const playVoiceAlert = async () => {
     const engine = audioEngineRef.current;
-    if (!engine || !armed) return;
+    if (!engine || !armed || !onRequestVoiceAlert) return;
 
-    engine.speakAlert({
-      text: latestSpokenRef.current,
-      language,
+    const responseData = await onRequestVoiceAlert({
       risk,
-      onStateChange: setIsSpeaking,
+      language: voiceProfile.languageCode,
+      geohash: activeGeohash,
+      recommendedSpeedKmh: recommendedSpeed,
+      visibilityMeters,
+    });
+
+    if (responseData?.audioBase64) {
+      await engine.playAudioBase64({
+        audioBase64: responseData.audioBase64,
+        risk,
+        onStateChange: setIsSpeaking,
+      });
+    }
+  };
+
+  const triggerVoiceAlert = () => {
+    playVoiceAlert().catch(() => {
+      setIsSpeaking(false);
     });
   };
 
-  // Announce once per scenario/risk/language transition while armed;
-  // stop immediately when disarmed and prevent overlapping or repeated speech.
+  // Announce once per risk/language transition while armed;
+  // stop immediately when disarmed and prevent overlapping requests.
   useEffect(() => {
     const engine = audioEngineRef.current;
     if (!armed) {
@@ -93,11 +115,8 @@ export default function DriverAudioHud({
     prevTriggerKeyRef.current = triggerKey;
 
     const timer = window.setTimeout(() => {
-      engine?.speakAlert({
-        text: latestSpokenRef.current,
-        language,
-        risk,
-        onStateChange: setIsSpeaking,
+      playVoiceAlert().catch(() => {
+        setIsSpeaking(false);
       });
     }, 80);
 
@@ -255,8 +274,16 @@ export default function DriverAudioHud({
                 ? "ARMED · MONITORING"
                 : "IDLE · AUDIO DISARMED"}
           </div>
-          <span className="hud-sector-badge">#{activeGeohash}</span>
+          <span className="hud-sector-badge">
+            {activeGeohash ? `#${activeGeohash}` : "NO CELL"}
+          </span>
         </div>
+
+        {voiceError && (
+          <div className="api-error-text" role="alert">
+            {voiceError}
+          </div>
+        )}
 
         {/* MINIMAL ADVISORY BANNER */}
         <div
@@ -331,15 +358,17 @@ export default function DriverAudioHud({
             <button
               type="button"
               className="replay-button"
-              disabled={!armed}
-              onClick={triggerLocalVoicePreview}
+              disabled={!armed || voiceRequestState === "fetching"}
+              onClick={triggerVoiceAlert}
               title={
                 armed
-                  ? "Play current scenario voice alert"
+                  ? "Request POST /voice/alert"
                   : "Arm Audio HUD first to play alert"
               }
             >
-              ▶ TEST VOICE
+              {voiceRequestState === "fetching"
+                ? "FETCHING..."
+                : "▶ TEST VOICE"}
             </button>
           </div>
         </div>
