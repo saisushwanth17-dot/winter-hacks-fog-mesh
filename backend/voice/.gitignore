@@ -1,0 +1,3 @@
+# Ignore locally generated preview audio clips
+preview_output/
+*.mp3

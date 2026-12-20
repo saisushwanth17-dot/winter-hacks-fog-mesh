@@ -1,0 +1,441 @@
+{
+  "Comment": "ZeroVis FogEscalationStateMachine (Standard) - Stage N2A hardened ASL definition. Authoritative hazard state is persisted by TelemetryFunction BEFORE execution; Step Functions validates transition identity (transitionVersion + resetGeneration + state), records workflow metadata without overwriting consensus fields, and exposes an N2B dispatch hook.",
+  "StartAt": "EvaluateSeverity",
+  "TimeoutSeconds": 90,
+  "States": {
+    "EvaluateSeverity": {
+      "Type": "Choice",
+      "Comment": "Validate locked input fields plus Stage N2A authoritative event identity fields.",
+      "Choices": [
+        {
+          "Or": [
+            { "Variable": "$.corridorId", "IsPresent": false },
+            { "Variable": "$.geohash", "IsPresent": false },
+            { "Variable": "$.previousState", "IsPresent": false },
+            { "Variable": "$.newState", "IsPresent": false },
+            { "Variable": "$.consensusScore", "IsPresent": false },
+            { "Variable": "$.activeVehicles", "IsPresent": false },
+            { "Variable": "$.recommendedSpeedKmph", "IsPresent": false },
+            { "Variable": "$.timestampMs", "IsPresent": false },
+            { "Variable": "$.eventId", "IsPresent": false },
+            { "Variable": "$.stateVersion", "IsPresent": false },
+            { "Variable": "$.transitionVersion", "IsPresent": false },
+            { "Variable": "$.resetGeneration", "IsPresent": false },
+            { "Variable": "$.expiresAtMs", "IsPresent": false },
+            { "Variable": "$.simulation", "IsPresent": false },
+            { "Variable": "$.notificationEligible", "IsPresent": false }
+          ],
+          "Next": "InvalidEscalationInput"
+        },
+        {
+          "Or": [
+            { "Not": { "Variable": "$.corridorId", "IsString": true } },
+            { "Not": { "Variable": "$.geohash", "IsString": true } },
+            { "Not": { "Variable": "$.previousState", "IsString": true } },
+            { "Not": { "Variable": "$.newState", "IsString": true } },
+            { "Not": { "Variable": "$.eventId", "IsString": true } },
+            { "Not": { "Variable": "$.consensusScore", "IsNumeric": true } },
+            { "Not": { "Variable": "$.activeVehicles", "IsNumeric": true } },
+            { "Not": { "Variable": "$.recommendedSpeedKmph", "IsNumeric": true } },
+            { "Not": { "Variable": "$.timestampMs", "IsNumeric": true } },
+            { "Not": { "Variable": "$.stateVersion", "IsNumeric": true } },
+            { "Not": { "Variable": "$.transitionVersion", "IsNumeric": true } },
+            { "Not": { "Variable": "$.resetGeneration", "IsNumeric": true } },
+            { "Not": { "Variable": "$.expiresAtMs", "IsNumeric": true } },
+            { "Not": { "Variable": "$.simulation", "IsBoolean": true } },
+            { "Not": { "Variable": "$.notificationEligible", "IsBoolean": true } },
+            { "Variable": "$.simulation", "BooleanEquals": false }
+          ],
+          "Next": "InvalidEscalationInput"
+        },
+        {
+          "Variable": "$.newState",
+          "StringEquals": "PATCHY_FOG",
+          "Next": "TransitionToPatchyFog"
+        },
+        {
+          "Variable": "$.newState",
+          "StringEquals": "PILEUP_RISK",
+          "Next": "TransitionToPileupRisk"
+        },
+        {
+          "Variable": "$.newState",
+          "StringEquals": "CLEAR",
+          "Next": "RecoverToClear"
+        }
+      ],
+      "Default": "InvalidEscalationInput"
+    },
+    "TransitionToPatchyFog": {
+      "Type": "Pass",
+      "Comment": "Classify transition to PATCHY_FOG while preserving authoritative event payload.",
+      "Parameters": {
+        "severityTier": "WARNING",
+        "transitionLabel": "ESCALATED_TO_PATCHY_FOG",
+        "alertPriority": "MEDIUM",
+        "executionArn.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.transitionMeta",
+      "Next": "RouteStateUpdateDomain"
+    },
+    "TransitionToPileupRisk": {
+      "Type": "Pass",
+      "Comment": "Classify transition to PILEUP_RISK while preserving authoritative event payload.",
+      "Parameters": {
+        "severityTier": "CRITICAL",
+        "transitionLabel": "ESCALATED_TO_PILEUP_RISK",
+        "alertPriority": "HIGH",
+        "executionArn.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.transitionMeta",
+      "Next": "RouteStateUpdateDomain"
+    },
+    "RecoverToClear": {
+      "Type": "Pass",
+      "Comment": "Classify recovery transition back to CLEAR while preserving authoritative event payload.",
+      "Parameters": {
+        "severityTier": "NORMAL",
+        "transitionLabel": "RECOVERED_TO_CLEAR",
+        "alertPriority": "LOW",
+        "executionArn.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.transitionMeta",
+      "Next": "RouteStateUpdateDomain"
+    },
+    "RouteStateUpdateDomain": {
+      "Type": "Choice",
+      "Comment": "Route trusted simulator transitions to isolated trusted state verification so public demo telemetry never blocks or invalidates trusted workflows.",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.telemetryTrustTier",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.telemetryTrustTier",
+              "StringEquals": "TRUSTED_SIMULATOR"
+            }
+          ],
+          "Next": "UpdateTrustedCorridorState"
+        }
+      ],
+      "Default": "UpdateCorridorState"
+    },
+    "UpdateTrustedCorridorState": {
+      "Type": "Task",
+      "Comment": "Conditionally record trusted Step Functions metadata ONLY if trustedTransitionVersion, resetGeneration, and trustedState still match.",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${CorridorStateTableName}",
+        "Key": {
+          "PK": {
+            "S.$": "States.Format('CORRIDOR#{}', $.corridorId)"
+          },
+          "SK": {
+            "S.$": "States.Format('GH#{}', $.geohash)"
+          }
+        },
+        "UpdateExpression": "SET trustedLastExecutionArn = :execArn, lastWorkflowTransition = :label, lastWorkflowUpdatedMs = :ts, lastWorkflowEventId = :evtId, trustedWorkflowDispatchPending = :false",
+        "ConditionExpression": "attribute_exists(PK) AND trustedTransitionVersion = :tver AND resetGeneration = :gen AND trustedState = :newState",
+        "ExpressionAttributeValues": {
+          ":execArn": {
+            "S.$": "$$.Execution.Id"
+          },
+          ":label": {
+            "S.$": "$.transitionMeta.transitionLabel"
+          },
+          ":ts": {
+            "N.$": "States.JsonToString($.timestampMs)"
+          },
+          ":evtId": {
+            "S.$": "$.eventId"
+          },
+          ":false": {
+            "BOOL": false
+          },
+          ":tver": {
+            "N.$": "States.JsonToString($.transitionVersion)"
+          },
+          ":gen": {
+            "N.$": "States.JsonToString($.resetGeneration)"
+          },
+          ":newState": {
+            "S.$": "$.newState"
+          }
+        }
+      },
+      "ResultPath": "$.dynamoUpdateResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.InternalServerError",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ConditionalCheckFailedException"
+          ],
+          "Comment": "Superseded by newer trusted transition or corridor reset; exit cleanly without dispatching stale notifications.",
+          "ResultPath": "$.conditionalSkip",
+          "Next": "StaleExecutionSkipped"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.dynamoError",
+          "Next": "WorkflowFailed"
+        }
+      ],
+      "Next": "LogEscalationMetric"
+    },
+    "UpdateCorridorState": {
+      "Type": "Task",
+      "Comment": "Conditionally record Step Functions metadata ONLY if transitionVersion, resetGeneration, and authoritative state still match. Never overwrites consensus fields.",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${CorridorStateTableName}",
+        "Key": {
+          "PK": {
+            "S.$": "States.Format('CORRIDOR#{}', $.corridorId)"
+          },
+          "SK": {
+            "S.$": "States.Format('GH#{}', $.geohash)"
+          }
+        },
+        "UpdateExpression": "SET lastExecutionArn = :execArn, lastWorkflowTransition = :label, lastWorkflowUpdatedMs = :ts, lastWorkflowEventId = :evtId, workflowDispatchPending = :false",
+        "ConditionExpression": "attribute_exists(PK) AND transitionVersion = :tver AND resetGeneration = :gen AND #st = :newState",
+        "ExpressionAttributeNames": {
+          "#st": "state"
+        },
+        "ExpressionAttributeValues": {
+          ":execArn": {
+            "S.$": "$$.Execution.Id"
+          },
+          ":label": {
+            "S.$": "$.transitionMeta.transitionLabel"
+          },
+          ":ts": {
+            "N.$": "States.JsonToString($.timestampMs)"
+          },
+          ":evtId": {
+            "S.$": "$.eventId"
+          },
+          ":false": {
+            "BOOL": false
+          },
+          ":tver": {
+            "N.$": "States.JsonToString($.transitionVersion)"
+          },
+          ":gen": {
+            "N.$": "States.JsonToString($.resetGeneration)"
+          },
+          ":newState": {
+            "S.$": "$.newState"
+          }
+        }
+      },
+      "ResultPath": "$.dynamoUpdateResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.InternalServerError",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ConditionalCheckFailedException"
+          ],
+          "Comment": "Superseded by newer transition or corridor reset; exit cleanly without dispatching stale notifications.",
+          "ResultPath": "$.conditionalSkip",
+          "Next": "StaleExecutionSkipped"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.dynamoError",
+          "Next": "WorkflowFailed"
+        }
+      ],
+      "Next": "LogEscalationMetric"
+    },
+    "StaleExecutionSkipped": {
+      "Type": "Pass",
+      "Comment": "No-op termination for workflows superseded by a newer transitionVersion or resetGeneration.",
+      "Next": "Done"
+    },
+    "LogEscalationMetric": {
+      "Type": "Task",
+      "Comment": "Publish hazard transition and consensus score metrics to CloudWatch namespace ZeroVis/Corridor.",
+      "Resource": "arn:aws:states:::aws-sdk:cloudwatch:putMetricData",
+      "Parameters": {
+        "Namespace": "ZeroVis/Corridor",
+        "MetricData": [
+          {
+            "MetricName": "StateTransitionCount",
+            "Dimensions": [
+              {
+                "Name": "CorridorId",
+                "Value.$": "$.corridorId"
+              },
+              {
+                "Name": "NewState",
+                "Value.$": "$.newState"
+              }
+            ],
+            "Value": 1,
+            "Unit": "Count"
+          },
+          {
+            "MetricName": "ConsensusScore",
+            "Dimensions": [
+              {
+                "Name": "CorridorId",
+                "Value.$": "$.corridorId"
+              }
+            ],
+            "Value.$": "$.consensusScore",
+            "Unit": "None"
+          }
+        ]
+      },
+      "ResultPath": "$.metricResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "CloudWatch.InternalServiceFault",
+            "CloudWatch.LimitExceededException",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Comment": "Metric emission failure is non-fatal to workflow and notification eligibility checks.",
+          "ResultPath": "$.metricError",
+          "Next": "CheckNotificationsEnabledFlag"
+        }
+      ],
+      "Next": "CheckNotificationsEnabledFlag"
+    },
+    "CheckNotificationsEnabledFlag": {
+      "Type": "Pass",
+      "Comment": "Inject stack-level NotificationsEnabled feature flag without overwriting original event fields.",
+      "Parameters": {
+        "enabled": "${NotificationsEnabled}"
+      },
+      "ResultPath": "$.notificationFeatureFlag",
+      "Next": "CheckNotificationEligibility"
+    },
+    "CheckNotificationEligibility": {
+      "Type": "Choice",
+      "Comment": "Invoke dispatcher only when NotificationsEnabled is true, event is notificationEligible, and telemetry originated from TRUSTED_SIMULATOR.",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.notificationFeatureFlag.enabled",
+              "StringEquals": "true"
+            },
+            {
+              "Variable": "$.notificationEligible",
+              "BooleanEquals": true
+            },
+            {
+              "Variable": "$.telemetryTrustTier",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.telemetryTrustTier",
+              "StringEquals": "TRUSTED_SIMULATOR"
+            }
+          ],
+          "Next": "DispatchHazardNotifications"
+        }
+      ],
+      "Default": "NotificationSkipped"
+    },
+    "NotificationSkipped": {
+      "Type": "Pass",
+      "Comment": "Notifications disabled, ineligible transition, or untrusted public demo event.",
+      "Next": "Done"
+    },
+    "DispatchHazardNotifications": {
+      "Type": "Task",
+      "TimeoutSeconds": 32,
+      "Comment": "Invoke Node.js 22 NotificationDispatcherFunction with the authoritative event preserved at root ($).",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${NotificationDispatcherFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.notificationDispatchResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Comment": "Notification dispatch failure must never corrupt authoritative hazard state or fail the escalation workflow.",
+          "ResultPath": "$.notificationDispatchError",
+          "Next": "NotificationDispatchFailed"
+        }
+      ],
+      "Next": "Done"
+    },
+    "NotificationDispatchFailed": {
+      "Type": "Pass",
+      "Comment": "Isolated notification failure state preserving authoritative consensus state.",
+      "Next": "Done"
+    },
+    "Done": {
+      "Type": "Succeed",
+      "Comment": "Corridor state escalation workflow completed cleanly."
+    },
+    "InvalidEscalationInput": {
+      "Type": "Fail",
+      "Error": "InvalidEscalationInput",
+      "Cause": "Missing or invalid required locked Step Functions input fields."
+    },
+    "WorkflowFailed": {
+      "Type": "Fail",
+      "Error": "WorkflowExecutionFailed",
+      "Cause": "Failed to update corridor workflow metadata in DynamoDB."
+    }
+  }
+}

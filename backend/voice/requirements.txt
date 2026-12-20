@@ -1,0 +1,2 @@
+# boto3 is pre-installed in the AWS Lambda Python 3.11+ runtime.
+# Keep production dependencies empty so SAM packaging stays tiny and cross-platform.

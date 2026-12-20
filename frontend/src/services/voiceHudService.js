@@ -1,18 +1,18 @@
 /**
- * Driver Audio HUD & Amazon Polly Interface Adapter
+ * Driver Audio HUD & Amazon Polly Audio Playback Service
  * ---------------------------------------------------------------------------
- * Prepares structured Amazon Polly Neural TTS / SSML payloads for English
- * and Hindi driver safety advisories.
+ * Strictly Amazon Polly-only audio architecture for English (en-IN) and Hindi
+ * (hi-IN). All browser Web Speech API / speechSynthesis fallbacks are removed.
  *
- * NOTE: AWS credentials and backend Lambda/API Gateway integration are NOT
- * implemented in this frontend-only module. Local audio playback uses browser
- * Web Speech API synthesis + Web Audio API tones as an offline demo preview.
+ * Audio playback decodes Base64 MP3 returned by POST /voice/alert through a
+ * Web Audio AudioContext + AnalyserNode so the waveform animates directly from
+ * real Polly audio.
  */
 
 export const POLLY_INTEGRATION_STATUS = {
   connected: false,
-  statusCode: "NEURAL_SSML_LOCAL_SYNTHESIS",
-  label: "AMAZON POLLY SSML · LOCAL WEB SPEECH ENGINE",
+  statusCode: "AWAITING_POLLY_SYNTHESIS",
+  label: "AMAZON POLLY · AWAITING SYNTHESIS",
 };
 
 export const POLLY_VOICE_PROFILES = {
@@ -21,7 +21,6 @@ export const POLLY_VOICE_PROFILES = {
     label: "English (India)",
     voiceId: "Kajal",
     languageCode: "en-IN",
-    speechLang: "en-IN",
     engine: "neural",
     outputFormat: "mp3",
   },
@@ -30,11 +29,25 @@ export const POLLY_VOICE_PROFILES = {
     label: "Hindi (India)",
     voiceId: "Kajal",
     languageCode: "hi-IN",
-    speechLang: "hi-IN",
     engine: "neural",
     outputFormat: "mp3",
   },
 };
+
+// backend/voice/polly_service.py serves a 0.2s silent MP3 (~1600 base64 chars)
+// when MOCK_POLLY=true. Real Polly neural/standard alerts are substantially larger.
+const MIN_PLAYABLE_POLLY_BASE64_LENGTH = 2500;
+
+export function isPlayablePollyAudio(response) {
+  if (!response || typeof response !== "object") return false;
+  if (response.mock === true) return false;
+  const audioBase64 = response.audioBase64;
+  if (typeof audioBase64 !== "string") return false;
+  const clean = audioBase64.includes(",")
+    ? audioBase64.split(",")[1].trim()
+    : audioBase64.trim();
+  return clean.length >= MIN_PLAYABLE_POLLY_BASE64_LENGTH;
+}
 
 const WARNING_MESSAGES = {
   CLEAR: {
@@ -43,7 +56,7 @@ const WARNING_MESSAGES = {
       instruction:
         "Visibility nominal at {visibility} m. Maintain {speed} km/h and safe lane spacing.",
       spoken:
-        "Fog Mesh safe driving advisory. Corridor clear in sector {geohash}. Visibility {visibility} meters. Maintain {speed} kilometers per hour and safe lane spacing.",
+        "ZeroVis safe driving advisory. Corridor clear in sector {geohash}. Visibility {visibility} meters. Maintain {speed} kilometers per hour and safe lane spacing.",
       rate: "100%",
     },
     HI: {
@@ -51,7 +64,7 @@ const WARNING_MESSAGES = {
       instruction:
         "दृश्यता {visibility} मीटर है। {speed} किमी/घंटा की गति और सुरक्षित दूरी बनाए रखें।",
       spoken:
-        "फॉग मेश सुरक्षित ड्राइविंग सूचना। सेक्टर {geohash} में मार्ग साफ है। दृश्यता {visibility} मीटर है। {speed} किलोमीटर प्रति घंटा की गति और सुरक्षित दूरी बनाए रखें।",
+        "ज़ीरोविज़ सुरक्षित ड्राइविंग सूचना। सेक्टर {geohash} में मार्ग साफ है। दृश्यता {visibility} मीटर है। {speed} किलोमीटर प्रति घंटा की गति और सुरक्षित दूरी बनाए रखें।",
       rate: "98%",
     },
   },
@@ -94,9 +107,9 @@ const WARNING_MESSAGES = {
 };
 
 const DEFAULT_PARAMS_BY_RISK = {
-  CLEAR: { speed: 80, visibility: 500 },
-  PATCHY_FOG: { speed: 50, visibility: 120 },
-  PILEUP_RISK: { speed: 20, visibility: 20 },
+  CLEAR: { speed: 90, visibility: 500 },
+  PATCHY_FOG: { speed: 45, visibility: 120 },
+  PILEUP_RISK: { speed: 25, visibility: 20 },
 };
 
 function escapeXml(value) {
@@ -135,16 +148,17 @@ export function getLocalizedWarning({
 }
 
 /**
- * Builds an AWS SDK / Lambda compatible Amazon Polly SynthesizeSpeech request.
- * Frontend interface preparation only — backend/AWS is not connected.
+ * Builds an inspectable Amazon Polly SynthesizeSpeech SSML preview matching the
+ * selected language (en-IN / hi-IN) and active corridor telemetry.
  */
 export function buildPollySynthesizePayload({
   risk = "CLEAR",
   scenario = "NORMAL",
   language = "EN",
-  recommendedSpeed = 80,
+  recommendedSpeed = 90,
   visibilityMeters = 500,
   activeGeohash = "ttnf8v",
+  integrationStatus = POLLY_INTEGRATION_STATUS.statusCode,
 }) {
   const profile = POLLY_VOICE_PROFILES[language] || POLLY_VOICE_PROFILES.EN;
   const warning = getLocalizedWarning({
@@ -161,7 +175,7 @@ export function buildPollySynthesizePayload({
 
   return {
     service: "AmazonPolly.SynthesizeSpeech",
-    integrationStatus: POLLY_INTEGRATION_STATUS.statusCode,
+    integrationStatus,
     request: {
       Engine: profile.engine,
       LanguageCode: profile.languageCode,
@@ -182,9 +196,9 @@ export function buildPollySynthesizePayload({
 }
 
 /**
- * Local browser speech synthesis + Web Audio tone preview engine.
- * Guarantees no overlapping announcements and animates waveform only while
- * speech playback is active.
+ * Web Audio playback engine for Amazon Polly Base64 MP3 responses.
+ * Strictly cancels prior playback via monotonic playback IDs and routes decoded
+ * Polly MP3 audio through an AnalyserNode for real-time waveform rendering.
  */
 export class LocalDriverAudioPreview {
   constructor() {
@@ -194,7 +208,6 @@ export class LocalDriverAudioPreview {
     this.isSpeaking = false;
     this.activePlaybackId = 0;
     this.speechTimeout = null;
-    this.speakDelayTimeout = null;
     this.activeOscillators = [];
     this.activeBufferSource = null;
     this.onStateChange = null;
@@ -260,80 +273,15 @@ export class LocalDriverAudioPreview {
     });
   }
 
-  selectBrowserVoice(voices, speechLang) {
-    if (!Array.isArray(voices) || voices.length === 0) return null;
-    const targetLower = speechLang.toLowerCase();
-    const baseLang = targetLower.split("-")[0];
-
-    return (
-      voices.find((v) => v.lang.toLowerCase() === targetLower) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith(baseLang)) ||
-      null
-    );
-  }
-
-  speakAlert({ text, language = "EN", risk = "CLEAR", onStateChange }) {
-    this.stop();
-
-    this.activePlaybackId += 1;
-    const playbackId = this.activePlaybackId;
-    this.onStateChange = onStateChange || null;
-
-    this.playAlertChime(risk);
-
-    const profile = POLLY_VOICE_PROFILES[language] || POLLY_VOICE_PROFILES.EN;
-    this.isSpeaking = true;
-    this.onStateChange?.(true);
-
-    const finishPlayback = () => {
-      if (this.activePlaybackId !== playbackId) return;
-      this.clearTimers();
-      this.isSpeaking = false;
-      this.onStateChange?.(false);
-    };
-
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      // Short post-cancel delay prevents Chromium speechSynthesis.cancel()+speak() race
-      this.speakDelayTimeout = window.setTimeout(() => {
-        if (this.activePlaybackId !== playbackId) return;
-
-        try {
-          const utterance = new SpeechSynthesisUtterance(text);
-          utterance.lang = profile.speechLang;
-          utterance.rate = risk === "PILEUP_RISK" ? 1.04 : 0.98;
-          utterance.pitch = 1.0;
-
-          const voices = window.speechSynthesis.getVoices();
-          const preferred = this.selectBrowserVoice(voices, profile.speechLang);
-          if (preferred) {
-            utterance.voice = preferred;
-          }
-
-          utterance.onend = finishPlayback;
-          utterance.onerror = finishPlayback;
-
-          window.speechSynthesis.speak(utterance);
-
-          // Safety cap if browser synthesis stalls without firing onend
-          this.speechTimeout = window.setTimeout(finishPlayback, 7500);
-        } catch {
-          this.speechTimeout = window.setTimeout(finishPlayback, 2400);
-        }
-      }, 45);
-      return;
-    }
-
-    this.speechTimeout = window.setTimeout(finishPlayback, 2400);
-  }
-
   /**
-   * Decodes and plays Base64-encoded audio returned by POST /voice/alert
-   * through the existing Web Audio AnalyserNode so the waveform reacts
-   * directly to real backend audio.
+   * Decodes and plays Base64-encoded MP3 audio returned by POST /voice/alert
+   * through the Web Audio AnalyserNode so the waveform reacts directly to
+   * Amazon Polly audio. Returns true if playback started, or "cancelled" if
+   * superseded/stopped before playback began. Throws on missing/invalid audio.
    */
   async playAudioBase64({ audioBase64, risk = "CLEAR", onStateChange }) {
     if (!audioBase64 || typeof audioBase64 !== "string") {
-      throw new Error("Missing audioBase64 payload from /voice/alert");
+      throw new Error("Missing audioBase64 payload from Amazon Polly.");
     }
 
     this.stop();
@@ -348,9 +296,16 @@ export class LocalDriverAudioPreview {
     }
 
     const base64Clean = audioBase64.includes(",")
-      ? audioBase64.split(",")[1]
-      : audioBase64;
-    const binary = atob(base64Clean);
+      ? audioBase64.split(",")[1].trim()
+      : audioBase64.trim();
+
+    let binary;
+    try {
+      binary = atob(base64Clean);
+    } catch {
+      throw new Error("Invalid Base64 audio payload returned by /voice/alert.");
+    }
+
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i += 1) {
       bytes[i] = binary.charCodeAt(i);
@@ -358,7 +313,7 @@ export class LocalDriverAudioPreview {
 
     const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
     if (this.activePlaybackId !== playbackId) {
-      return;
+      return "cancelled";
     }
 
     this.playAlertChime(risk);
@@ -371,24 +326,39 @@ export class LocalDriverAudioPreview {
     this.isSpeaking = true;
     this.onStateChange?.(true);
 
-    source.onended = () => {
+    const finishPlayback = () => {
       if (this.activePlaybackId !== playbackId) return;
-      this.activeBufferSource = null;
+      this.clearTimers();
+      if (this.activeBufferSource === source) {
+        source.onended = null;
+        this.activeBufferSource = null;
+      }
       this.isSpeaking = false;
       this.onStateChange?.(false);
     };
 
+    source.onended = finishPlayback;
+    const maxDurationMs = Math.max(
+      2500,
+      Math.ceil((audioBuffer.duration || 6) * 1000) + 1000
+    );
+    this.speechTimeout = window.setTimeout(finishPlayback, maxDurationMs);
+
     source.start(0);
+    return true;
+  }
+
+  /**
+   * Compatibility alias forwarding directly to playAudioBase64 (Polly-only).
+   */
+  playPollyAudio(options) {
+    return this.playAudioBase64(options);
   }
 
   clearTimers() {
     if (this.speechTimeout) {
       clearTimeout(this.speechTimeout);
       this.speechTimeout = null;
-    }
-    if (this.speakDelayTimeout) {
-      clearTimeout(this.speakDelayTimeout);
-      this.speakDelayTimeout = null;
     }
   }
 
@@ -399,6 +369,7 @@ export class LocalDriverAudioPreview {
     this.activeOscillators.forEach((osc) => {
       try {
         osc.stop();
+        osc.disconnect();
       } catch {
         // Ignore already-stopped oscillators
       }
@@ -406,19 +377,18 @@ export class LocalDriverAudioPreview {
     this.activeOscillators = [];
 
     if (this.activeBufferSource) {
+      const source = this.activeBufferSource;
+      this.activeBufferSource = null;
+      source.onended = null;
       try {
-        this.activeBufferSource.stop();
+        source.stop();
       } catch {
         // Ignore already-stopped audio buffer sources
       }
-      this.activeBufferSource = null;
-    }
-
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
-        window.speechSynthesis.cancel();
+        source.disconnect();
       } catch {
-        // Ignore speech synthesis cancellation errors
+        // Ignore already-disconnected audio buffer sources
       }
     }
 
@@ -431,7 +401,7 @@ export class LocalDriverAudioPreview {
 
   /**
    * Returns normalized bar levels (0..1) for the Driver Audio HUD waveform.
-   * Remains flat unless armed AND speech is actively playing.
+   * Remains flat unless armed AND Polly audio is actively playing.
    */
   sampleWaveformBars(barCount, { armed, isSpeaking, tick }) {
     const idleBaseline = new Array(barCount).fill(0.08);
@@ -454,11 +424,12 @@ export class LocalDriverAudioPreview {
       const harmonic =
         Math.sin(tick * 0.22 + i * 0.55) * 0.5 +
         Math.cos(tick * 0.14 - i * 0.35) * 0.5;
-      const speechEnvelope = Math.abs(harmonic) * 0.54 + 0.18;
+      const speechEnvelope =
+        audioEnergy > 0.01 ? Math.abs(harmonic) * 0.24 : Math.abs(harmonic) * 0.42 + 0.14;
 
       return Math.max(
-        0.12,
-        Math.min(1, 0.24 + speechEnvelope + freqBin * 0.5 + audioEnergy * 0.2)
+        0.1,
+        Math.min(1, 0.12 + speechEnvelope + freqBin * 0.72 + audioEnergy * 0.22)
       );
     });
   }
