@@ -38,6 +38,13 @@ RECOMMENDED_SPEED_BY_STATE: Final[dict[str, int]] = {
     STATE_PILEUP_RISK: 25,
 }
 
+# YEIDA / NHAI Official Winter Fog Speed Limits for Heavy Motor Vehicles (HMVs: Trucks/Buses)
+HEAVY_VEHICLE_SPEED_BY_STATE: Final[dict[str, int]] = {
+    STATE_CLEAR: 60,
+    STATE_PATCHY_FOG: 45,
+    STATE_PILEUP_RISK: 25,
+}
+
 SUPPRESSION_REASON_INSUFFICIENT_VEHICLES: Final[str] = (
     "Insufficient independent vehicles (1/3 required)"
 )

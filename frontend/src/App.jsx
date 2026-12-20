@@ -3,9 +3,12 @@ import "./App.css";
 import AwsPipelineStrip from "./components/AwsPipelineStrip";
 import ConsensusSparkline from "./components/ConsensusSparkline";
 import DriverAudioHud from "./components/DriverAudioHud";
+import DriverCopilotView from "./components/DriverCopilotView";
 import ExpresswaySimulator from "./components/ExpresswaySimulator";
 import NotificationHistory from "./components/NotificationHistory";
 import NotificationSettings from "./components/NotificationSettings";
+import RoutePlannerView from "./components/RoutePlannerView";
+import { useDriverGps } from "./hooks/useDriverGps";
 import {
   clearNotificationHistory,
   isStandalonePwa,
@@ -22,9 +25,16 @@ import {
 import {
   API_BASE_URL,
   getCorridorState,
+  getSatelliteWeather,
   resetCorridor,
   sendTelemetry,
 } from "./services/apiClient";
+import { CORRIDOR_CATALOG } from "./data/corridorRoutes";
+import {
+  fetchHighwayRoute,
+  fetchNearbyHighwayDestinations,
+  fetchNearbySafeStops,
+} from "./services/routingAndMapService";
 
 function formatShortArn(arn) {
   if (!arn) return "STANDBY";
@@ -101,6 +111,8 @@ function buildScenarioEvents(prevState, nextState, nextSeqStart) {
 }
 
 function App() {
+  const [activeTab, setActiveTab] = useState("copilot");
+  const [selectedCorridorId, setSelectedCorridorId] = useState(DEFAULT_CORRIDOR_ID);
   const [simulation, setSimulation] = useState(() =>
     createSimulationState("NORMAL")
   );
@@ -559,6 +571,185 @@ function App() {
       .catch(() => {});
   };
 
+  const handleGpsTelemetryAccepted = useCallback(
+    (resp) => {
+      if (!resp) return;
+      setBackendStatus("LIVE");
+      const nextRisk = resp.segmentState || "CLEAR";
+      setAwsTelemetry((prev) => ({
+        ...prev,
+        latencyMs: resp.processingLatencyMs ?? prev.latencyMs,
+        geohash: resp.geohash || prev.geohash,
+        stepFunctionExecutionArn:
+          resp.stepFunctionExecutionArn || prev.stepFunctionExecutionArn,
+        consensusScore:
+          typeof resp.consensusScore === "number"
+            ? resp.consensusScore
+            : prev.consensusScore,
+      }));
+      setSimulation((prev) => ({
+        ...prev,
+        risk: nextRisk,
+        recommendedSpeedKmh: resp.recommendedSpeedKmph ?? prev.recommendedSpeedKmh,
+        visibilityMeters:
+          nextRisk === "PILEUP_RISK" ? 20 : nextRisk === "PATCHY_FOG" ? 65 : 500,
+        activeGeohash: resp.geohash || prev.activeGeohash,
+        falsePositiveSuppressed: Boolean(resp.falsePositiveSuppressed),
+        geohashSegments: syncSegmentsWithBackend(
+          prev.geohashSegments,
+          resp.geohash,
+          nextRisk,
+          resp.consensusScore
+        ),
+      }));
+    },
+    []
+  );
+
+  const gpsState = useDriverGps({
+    corridorId: selectedCorridorId,
+    onTelemetryAccepted: handleGpsTelemetryAccepted,
+  });
+
+  // Shared live Route, OSM Safe Stops, Nearby Destinations & Open-Meteo/NOAA Weather
+  const [selectedDestination, setSelectedDestination] = useState(null);
+  const [routeData, setRouteData] = useState(null);
+  const [safeStops, setSafeStops] = useState([]);
+  const [satelliteWeather, setSatelliteWeather] = useState(null);
+  const [routeWeatherZones, setRouteWeatherZones] = useState([]);
+  const [nearbyDestinations, setNearbyDestinations] = useState(null);
+  const [isPlanningRoute, setIsPlanningRoute] = useState(false);
+  const lastFetchedCityKeyRef = useRef("");
+
+  useEffect(() => {
+    const pos = gpsState.position;
+    if (!pos) return;
+    const key = `${pos.lat.toFixed(2)},${pos.lon.toFixed(2)}`;
+    if (lastFetchedCityKeyRef.current === key) return;
+    lastFetchedCityKeyRef.current = key;
+
+    void fetchNearbyHighwayDestinations(pos.lat, pos.lon).then((places) => {
+      if (places && places.length > 0) {
+        setNearbyDestinations(places);
+      }
+    });
+  }, [gpsState.position]);
+
+  const handleSelectDestination = useCallback(
+    async (dest) => {
+      if (!dest) {
+        setSelectedDestination(null);
+        return;
+      }
+      setIsPlanningRoute(true);
+      setSelectedDestination(dest);
+      setSafeStops([]);
+      setRouteWeatherZones([]);
+      if (dest.corridorId) {
+        setSelectedCorridorId(dest.corridorId);
+      }
+
+      const activeCorridor =
+        CORRIDOR_CATALOG[dest.corridorId || selectedCorridorId] ||
+        CORRIDOR_CATALOG[DEFAULT_CORRIDOR_ID];
+      const origin = gpsState.position || activeCorridor.defaultCenter;
+
+      const route = await fetchHighwayRoute(origin, {
+        lat: dest.lat,
+        lon: dest.lon,
+      });
+      setRouteData(route);
+
+      // Sample Open-Meteo + NOAA METAR along 3 zones of the route:
+      // Zone 0: 20%-48% (sample 0.35), Zone 1: 48%-78% (sample 0.65), Zone 2: 78%-100% (sample 0.96)
+      const coords = route?.coordinates || [];
+      const zoneDefs = [
+        { sampleFrac: 0.35, startFrac: 0.2, endFrac: 0.48 },
+        { sampleFrac: 0.65, startFrac: 0.48, endFrac: 0.78 },
+        { sampleFrac: 0.96, startFrac: 0.78, endFrac: 1.0 },
+      ];
+      const samplePts =
+        coords.length >= 4
+          ? zoneDefs.map((z) => {
+              const pt =
+                coords[
+                  Math.min(coords.length - 1, Math.floor(z.sampleFrac * (coords.length - 1)))
+                ];
+              return { ...z, lat: pt[1], lon: pt[0] };
+            })
+          : [{ sampleFrac: 1, startFrac: 0.75, endFrac: 1.0, lat: dest.lat, lon: dest.lon }];
+
+      const [weatherResults, stops] = await Promise.all([
+        Promise.all(
+          samplePts.map((pt) => getSatelliteWeather(pt.lat, pt.lon).catch(() => null))
+        ),
+        fetchNearbySafeStops(origin.lat, origin.lon, coords),
+      ]);
+
+      const zones = samplePts
+        .map((pt, idx) => {
+          const w = weatherResults[idx];
+          if (!w) return null;
+          const isDense = w.satelliteFogRisk === "DENSE_FOG_ADVISORY";
+          const isPatchy =
+            w.satelliteFogRisk === "PATCHY_FOG" || (w.metar?.metarScore || 0) >= 0.35;
+          const zoneRisk = isDense ? "PILEUP_RISK" : isPatchy ? "PATCHY_FOG" : "CLEAR";
+          return {
+            startFrac: pt.startFrac,
+            endFrac: pt.endFrac,
+            risk: zoneRisk,
+          };
+        })
+        .filter(Boolean);
+      setRouteWeatherZones(zones);
+
+      const validWeathers = weatherResults.filter(Boolean);
+      const worstWeather =
+        validWeathers.find((w) => w.satelliteFogRisk === "DENSE_FOG_ADVISORY") ||
+        validWeathers.find((w) => w.satelliteFogRisk === "PATCHY_FOG") ||
+        validWeathers.find((w) => (w.metar?.metarScore || 0) >= 0.35) ||
+        validWeathers[validWeathers.length - 1] ||
+        null;
+
+      if (worstWeather) setSatelliteWeather(worstWeather);
+      setSafeStops(stops || []);
+      setIsPlanningRoute(false);
+    },
+    [gpsState.position, selectedCorridorId]
+  );
+
+  // Poll live corridor state every 5s so Driver Co-Pilot stays synced with AWS DynamoDB
+  useEffect(() => {
+    if (activeTab === "demo") return undefined;
+    const poll = () => {
+      getCorridorState(selectedCorridorId)
+        .then((data) => {
+          setBackendStatus("LIVE");
+          const overall = data?.overallStatus || "CLEAR";
+          const seg = data?.segments?.[0];
+          if (!seg) return;
+          setSimulation((prev) => ({
+            ...prev,
+            risk: overall,
+            recommendedSpeedKmh: seg.recommendedSpeedKmph ?? prev.recommendedSpeedKmh,
+            visibilityMeters:
+              overall === "PILEUP_RISK" ? 20 : overall === "PATCHY_FOG" ? 65 : 500,
+            activeGeohash: seg.geohash || prev.activeGeohash,
+            geohashSegments: syncSegmentsWithBackend(
+              prev.geohashSegments,
+              seg.geohash,
+              overall,
+              seg.consensusScore
+            ),
+          }));
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = window.setInterval(poll, 5000);
+    return () => window.clearInterval(id);
+  }, [activeTab, selectedCorridorId]);
+
   const {
     scenario,
     risk,
@@ -622,7 +813,58 @@ function App() {
         </div>
       </header>
 
-      <section className="mission-grid">
+      {activeTab === "copilot" && (
+        <DriverCopilotView
+          corridorId={selectedCorridorId}
+          onSelectCorridor={setSelectedCorridorId}
+          selectedDestination={selectedDestination}
+          onSelectDestination={handleSelectDestination}
+          routeData={routeData}
+          safeStops={safeStops}
+          satelliteWeather={satelliteWeather}
+          routeWeatherZones={routeWeatherZones}
+          nearbyDestinations={nearbyDestinations}
+          isPlanning={isPlanningRoute}
+          segments={simulation.geohashSegments}
+          risk={risk}
+          recommendedSpeed={recommendedSpeedKmh}
+          visibilityMeters={visibilityMeters}
+          activeGeohash={activeGeohash}
+          activeVehicleCount={vehicles.length}
+          falsePositiveSuppressed={simulation.falsePositiveSuppressed}
+          armed={armed}
+          onToggleArm={handleToggleArm}
+          language={language}
+          onSelectLanguage={setLanguage}
+          gpsState={gpsState}
+          onOpenRouteTab={() => setActiveTab("route")}
+          onVoiceTelemetry={handleVoiceTelemetry}
+          installPromptEvent={installPromptEvent}
+          onClearInstallPrompt={() => setInstallPromptEvent(null)}
+        />
+      )}
+
+      {activeTab === "route" && (
+        <RoutePlannerView
+          corridorId={selectedCorridorId}
+          onSelectCorridor={setSelectedCorridorId}
+          selectedDestination={selectedDestination}
+          onSelectDestination={handleSelectDestination}
+          routeData={routeData}
+          safeStops={safeStops}
+          satelliteWeather={satelliteWeather}
+          routeWeatherZones={routeWeatherZones}
+          nearbyDestinations={nearbyDestinations}
+          gpsPosition={gpsState.position}
+          segments={simulation.geohashSegments}
+          risk={risk}
+          onSwitchToCopilot={() => setActiveTab("copilot")}
+        />
+      )}
+
+      {activeTab === "demo" && (
+        <>
+          <section className="mission-grid">
         <section className="mission-left">
           <div className="section-heading">
             <div>
@@ -859,10 +1101,47 @@ function App() {
         />
       </section>
 
-      <footer className="footer">
-        <span>ZEROVIS · EXPRESSWAY VISIBILITY &amp; SAFETY SYSTEM</span>
-        <span>YAMUNA CORRIDOR / NORTHBOUND</span>
-      </footer>
+          <footer className="footer">
+            <span>ZEROVIS · EXPRESSWAY VISIBILITY &amp; SAFETY SYSTEM</span>
+            <span>YAMUNA CORRIDOR / NORTHBOUND</span>
+          </footer>
+        </>
+      )}
+
+      <nav className="bottom-nav-bar" aria-label="Primary navigation">
+        <button
+          type="button"
+          className={`bottom-nav-btn ${activeTab === "copilot" ? "active" : ""}`}
+          onClick={() => setActiveTab("copilot")}
+        >
+          <span className="nav-icon" aria-hidden="true">
+            🛣
+          </span>
+          <span>Co-Pilot</span>
+        </button>
+
+        <button
+          type="button"
+          className={`bottom-nav-btn ${activeTab === "route" ? "active" : ""}`}
+          onClick={() => setActiveTab("route")}
+        >
+          <span className="nav-icon" aria-hidden="true">
+            🧭
+          </span>
+          <span>Route</span>
+        </button>
+
+        <button
+          type="button"
+          className={`bottom-nav-btn ${activeTab === "demo" ? "active" : ""}`}
+          onClick={() => setActiveTab("demo")}
+        >
+          <span className="nav-icon" aria-hidden="true">
+            ⚙
+          </span>
+          <span>Demo &amp; AWS</span>
+        </button>
+      </nav>
     </main>
   );
 }
