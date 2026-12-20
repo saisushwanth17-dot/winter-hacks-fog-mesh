@@ -5,49 +5,41 @@ import {
   SUPPORTED_LANGUAGES,
   SUPPORTED_SEVERITIES,
   disableNotifications,
+  enableLocalNotifications,
   enableNotifications,
   reconcileNotificationState,
   recoverNotificationSubscription,
+  sendLocalTestNotification,
   triggerLocalDemoNotification,
   updateNotificationPreferences,
 } from "../services/pushNotificationService";
 
-function formatExpiry(expiresAtMs) {
-  if (!expiresAtMs) return "Not registered";
-  const diffHours = Math.round((expiresAtMs - Date.now()) / (60 * 60 * 1000));
-  const dateStr = new Date(expiresAtMs).toLocaleDateString();
-  if (diffHours <= 0) return `Expired (${dateStr})`;
-  if (diffHours < 24) return `Expires in ${diffHours}h (${dateStr})`;
-  return `Active through ${dateStr} (${Math.round(diffHours / 24)}d)`;
+function logDevDiagnostic(event, details) {
+  if (!import.meta.env.DEV) return;
+  console.debug(`[ZeroVis Notifications] ${event}`, details);
 }
 
-function getStatusBadge(status) {
-  switch (status) {
-    case NOTIFICATION_STATES.SUBSCRIPTION_ACTIVE:
-      return { label: "ACTIVE", tone: "clear" };
-    case NOTIFICATION_STATES.BACKEND_DISABLED:
-      return { label: "DISABLED ON SERVER", tone: "muted" };
-    case NOTIFICATION_STATES.PERMISSION_DENIED:
-      return { label: "PERMISSION BLOCKED", tone: "danger" };
-    case NOTIFICATION_STATES.INSTALLATION_REQUIRED:
-      return { label: "INSTALL REQUIRED (iOS)", tone: "warn" };
-    case NOTIFICATION_STATES.UNSUPPORTED_BROWSER:
-    case NOTIFICATION_STATES.INSECURE_CONTEXT:
-      return { label: "UNSUPPORTED", tone: "muted" };
-    case NOTIFICATION_STATES.SUBSCRIPTION_EXPIRED:
-    case NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED:
-      return { label: "RECOVERY NEEDED", tone: "warn" };
-    case NOTIFICATION_STATES.OFFLINE:
-      return { label: "OFFLINE", tone: "warn" };
-    case NOTIFICATION_STATES.TEMPORARY_ERROR:
-      return { label: "UNAVAILABLE", tone: "warn" };
-    default:
-      return { label: "STANDBY", tone: "idle" };
+function toUserFriendlyError(err, fallback) {
+  const msg = String(err?.message || "");
+  if (/blocked|denied/i.test(msg)) {
+    return "To turn on alerts, allow notifications for ZeroVis in your browser settings and reload the page.";
   }
+  if (/dismissed/i.test(msg)) {
+    return "Allow notifications when prompted to receive safety alerts on this device.";
+  }
+  if (/https|secure/i.test(msg)) {
+    return "Open ZeroVis over a secure HTTPS connection to turn on notifications.";
+  }
+  if (/not support|notification api/i.test(msg)) {
+    return "Your browser doesn't support device notifications.";
+  }
+  return fallback;
 }
 
 const DEFAULT_NOTIFICATION_SERVICE = {
   reconcileNotificationState,
+  enableLocalNotifications,
+  sendLocalTestNotification,
   enableNotifications,
   updateNotificationPreferences,
   disableNotifications,
@@ -70,9 +62,10 @@ export default function NotificationSettings({
   const [minSeverity, setMinSeverity] = useState("PATCHY_FOG");
   const [stateInfo, setStateInfo] = useState({
     status: NOTIFICATION_STATES.PERMISSION_NOT_REQUESTED,
-    message: "Checking browser and notification service readiness...",
-    capabilities: { supported: true, ios: false, standalone: false },
+    capabilities: { supported: true, localSupported: true, ios: false, standalone: false },
     backendConfig: null,
+    local: null,
+    remote: null,
     meta: null,
     swResult: null,
   });
@@ -88,6 +81,15 @@ export default function NotificationSettings({
         .then((res) => {
           if (!active) return;
           setStateInfo(res);
+          logDevDiagnostic("reconcile", {
+            status: res.status,
+            localStatus: res.local?.status ?? null,
+            localPermission: res.local?.permission ?? res.capabilities?.permission ?? null,
+            swRegistered: res.local?.swRegistered ?? null,
+            swReason: res.local?.swReason ?? null,
+            swError: res.local?.swError ?? null,
+            remoteStatus: res.remote?.status ?? null,
+          });
           if (res.meta) {
             if (res.meta.corridorId) setCorridorId(res.meta.corridorId);
             if (res.meta.language) setLanguage(res.meta.language);
@@ -96,7 +98,7 @@ export default function NotificationSettings({
         })
         .catch((err) => {
           if (!active) return;
-          setErrorMsg(err?.message || "Unable to verify notification status.");
+          logDevDiagnostic("reconcile-error", { message: err?.message });
         });
     };
     syncState();
@@ -124,27 +126,144 @@ export default function NotificationSettings({
     return res;
   };
 
-  const handleEnable = async () => {
+  // Resolve current browser notification capability cleanly (including legacy mock shapes)
+  const cap = stateInfo.capabilities || {};
+  const local = stateInfo.local || null;
+  const secureContext = local ? Boolean(local.secureContext) : cap.secureContext !== false;
+  const localSupported = local
+    ? Boolean(local.supported)
+    : cap.localSupported !== undefined
+      ? Boolean(cap.localSupported)
+      : Boolean(cap.supported !== false && cap.hasNotification !== false);
+  const permission =
+    local?.permission ||
+    cap.permission ||
+    (stateInfo.status === NOTIFICATION_STATES.PERMISSION_DENIED
+      ? "denied"
+      : stateInfo.status === NOTIFICATION_STATES.PERMISSION_GRANTED ||
+          stateInfo.status === NOTIFICATION_STATES.SUBSCRIPTION_ACTIVE
+        ? "granted"
+        : "default");
+
+  const isDenied = permission === "denied";
+  const isUnsupported =
+    !secureContext ||
+    !localSupported ||
+    permission === "unsupported" ||
+    stateInfo.status === NOTIFICATION_STATES.UNSUPPORTED_BROWSER ||
+    stateInfo.status === NOTIFICATION_STATES.INSECURE_CONTEXT;
+  const isNotificationsOn = !isUnsupported && permission === "granted";
+
+  const isRemoteActive = stateInfo.status === NOTIFICATION_STATES.SUBSCRIPTION_ACTIVE;
+  const needsRecovery =
+    stateInfo.status === NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED ||
+    stateInfo.status === NOTIFICATION_STATES.SUBSCRIPTION_EXPIRED;
+  const backendEnabled = Boolean(stateInfo.backendConfig?.enabled);
+
+  const handleTestNotification = async () => {
     setBusy(true);
     setErrorMsg("");
     setActionNotice("");
     try {
-      await ops.enableNotifications({
-        corridorId,
-        language,
-        minSeverity,
-        vapidPublicKey: stateInfo.backendConfig?.vapidPublicKey || undefined,
-      });
-      await refreshState();
-      setActionNotice("Pre-trip simulated corridor alerts enabled for this browser.");
+      // Request permission inside user click gesture if not granted yet
+      if (permission !== "granted" && typeof ops.enableLocalNotifications === "function") {
+        const enabledRes = await ops.enableLocalNotifications();
+        logDevDiagnostic("enable-local", {
+          deliveryMode: enabledRes?.deliveryMode ?? null,
+          swError: enabledRes?.swError ?? null,
+        });
+      }
+
+      if (typeof ops.sendLocalTestNotification === "function") {
+        const result = await ops.sendLocalTestNotification({
+          corridorId,
+          language,
+          severity: minSeverity,
+        });
+        logDevDiagnostic("local-test", {
+          deliveryMode: result?.deliveryMode ?? null,
+          swWarning: result?.swWarning ?? null,
+        });
+        await refreshState().catch(() => {});
+        if (typeof onHistoryUpdated === "function") {
+          onHistoryUpdated(result.history);
+        }
+        setActionNotice("Test notification sent to this device.");
+      } else {
+        const updatedHistory = await ops.triggerLocalDemoNotification(
+          { corridorId, language, severity: minSeverity },
+          { registration: stateInfo.swResult?.registration || null }
+        );
+        await refreshState().catch(() => {});
+        if (typeof onHistoryUpdated === "function") {
+          onHistoryUpdated(updatedHistory);
+        }
+        setActionNotice("Test notification sent to this device.");
+      }
+
+      // Preserve future remote Web Push auto-subscription path when backend is enabled
+      if (
+        backendEnabled &&
+        !isRemoteActive &&
+        !needsRecovery &&
+        typeof ops.enableNotifications === "function"
+      ) {
+        await ops
+          .enableNotifications({
+            corridorId,
+            language,
+            minSeverity,
+            vapidPublicKey: stateInfo.backendConfig?.vapidPublicKey || undefined,
+          })
+          .then(() => refreshState())
+          .catch((remoteErr) => {
+            logDevDiagnostic("remote-subscribe-skipped", { message: remoteErr?.message });
+          });
+      }
     } catch (err) {
-      setErrorMsg(err?.message || "Failed to enable notifications.");
+      logDevDiagnostic("test-notification-error", { message: err?.message });
+      await refreshState().catch(() => {});
+      setErrorMsg(
+        toUserFriendlyError(
+          err,
+          "Could not send a test notification right now. Please check your browser settings and try again."
+        )
+      );
     } finally {
       setBusy(false);
     }
   };
 
-  const handleUpdate = async () => {
+  const handleInstallPwa = async () => {
+    setErrorMsg("");
+    setActionNotice("");
+    if (isStandalone) {
+      setActionNotice("ZeroVis is already installed on this device.");
+      return;
+    }
+    if (installPromptEvent && typeof installPromptEvent.prompt === "function") {
+      try {
+        await installPromptEvent.prompt();
+        if (typeof onClearInstallPrompt === "function") {
+          onClearInstallPrompt();
+        }
+      } catch {
+        // User dismissed install prompt
+      }
+      return;
+    }
+    if (cap.ios) {
+      setActionNotice(
+        "To install ZeroVis on iPhone or iPad, tap Share in Safari and choose Add to Home Screen."
+      );
+    } else {
+      setActionNotice(
+        "To install ZeroVis, use your browser menu and choose Install app or Add to Home Screen."
+      );
+    }
+  };
+
+  const handleUpdatePreferences = async () => {
     setBusy(true);
     setErrorMsg("");
     setActionNotice("");
@@ -155,9 +274,10 @@ export default function NotificationSettings({
         minSeverity,
       });
       await refreshState();
-      setActionNotice("Notification preferences updated and 7-day registration renewed.");
+      setActionNotice("Alert preferences saved.");
     } catch (err) {
-      setErrorMsg(err?.message || "Failed to update preferences.");
+      logDevDiagnostic("update-error", { message: err?.message });
+      setErrorMsg("Could not save alert preferences right now. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -175,9 +295,15 @@ export default function NotificationSettings({
         vapidPublicKey: stateInfo.backendConfig?.vapidPublicKey || undefined,
       });
       await refreshState();
-      setActionNotice("Subscription recovered with fresh browser registration.");
+      setActionNotice("Alert settings refreshed for this device.");
     } catch (err) {
-      setErrorMsg(err?.message || "Failed to recover subscription.");
+      logDevDiagnostic("recover-error", { message: err?.message });
+      setErrorMsg(
+        toUserFriendlyError(
+          err,
+          "Could not refresh alert settings right now. Please try again."
+        )
+      );
     } finally {
       setBusy(false);
     }
@@ -191,82 +317,43 @@ export default function NotificationSettings({
       const res = await ops.disableNotifications();
       await refreshState();
       setActionNotice(
-        res.pendingCleanup
-          ? "Browser notifications stopped. Backend cleanup will complete once online."
-          : "Notifications disabled for this browser. Local history remains preserved."
+        res?.pendingCleanup
+          ? "Alerts turned off on this device."
+          : "Alerts turned off. Your alert history is saved."
       );
     } catch (err) {
-      setErrorMsg(err?.message || "Failed to disable notifications.");
+      logDevDiagnostic("disable-error", { message: err?.message });
+      setErrorMsg("Could not turn off alerts right now. Please try again.");
     } finally {
       setBusy(false);
     }
   };
-
-  const handleInstallPwa = async () => {
-    if (!installPromptEvent || typeof installPromptEvent.prompt !== "function") {
-      return;
-    }
-    try {
-      await installPromptEvent.prompt();
-      if (typeof onClearInstallPrompt === "function") {
-        onClearInstallPrompt();
-      }
-    } catch {
-      // User dismissed install dialog
-    }
-  };
-
-  const handleLocalDemo = async () => {
-    if (!import.meta.env.DEV) return;
-    setBusy(true);
-    setErrorMsg("");
-    setActionNotice("");
-    try {
-      const updatedHistory = await ops.triggerLocalDemoNotification(
-        { corridorId, language, severity: "PILEUP_RISK" },
-        { registration: stateInfo.swResult?.registration || null }
-      );
-      if (typeof onHistoryUpdated === "function") {
-        onHistoryUpdated(updatedHistory);
-      }
-      setActionNotice(
-        "Local browser simulation alert recorded (dev-only mock; not remote Web Push)."
-      );
-    } catch (err) {
-      setErrorMsg(err?.message || "Unable to trigger local demo notification.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const badge = getStatusBadge(stateInfo.status);
-  const isActive = stateInfo.status === NOTIFICATION_STATES.SUBSCRIPTION_ACTIVE;
-  const needsRecovery =
-    stateInfo.status === NOTIFICATION_STATES.SUBSCRIPTION_RECOVERY_REQUIRED ||
-    stateInfo.status === NOTIFICATION_STATES.SUBSCRIPTION_EXPIRED;
-  const backendEnabled = Boolean(stateInfo.backendConfig?.enabled);
-  const capSupported = Boolean(stateInfo.capabilities?.supported);
 
   return (
     <section
-      className="panel notif-panel"
+      className="panel notif-panel notif-user-panel"
       aria-labelledby="zerovis-notif-heading"
     >
-      <div className="section-heading">
+      <div className="notif-user-header">
         <div>
-          <span className="section-kicker">PWA / PRE-TRIP WEB PUSH</span>
-          <h2 id="zerovis-notif-heading">Proactive Hazard Notifications</h2>
+          <h2 id="zerovis-notif-heading" className="notif-user-title">
+            Stay informed on the road
+          </h2>
+          <p className="notif-user-desc">
+            Receive important visibility and expressway safety alerts while using ZeroVis.
+          </p>
         </div>
-        <span className={`notif-badge notif-tone-${badge.tone}`} role="status">
-          {badge.label}
+
+        <span
+          className={`notif-state-pill ${isNotificationsOn ? "is-on" : "is-off"}`}
+          role="status"
+        >
+          <i aria-hidden="true" />
+          <span>
+            Browser notifications: {isNotificationsOn ? "ON" : "OFF"}
+          </span>
         </span>
       </div>
-
-      <p className="notif-disclaimer">
-        Free &middot; No account required &middot; Configure while stationary &middot;
-        Simulation alerts only — delivery depends on browser, device, and network
-        availability.
-      </p>
 
       <div className="notif-form-grid">
         <div className="notif-field">
@@ -318,27 +405,18 @@ export default function NotificationSettings({
         </div>
       </div>
 
-      <div className="notif-meta-row">
-        <span>{stateInfo.message}</span>
-        {stateInfo.meta?.expiresAtMs ? (
-          <span className="notif-expiry">
-            {formatExpiry(stateInfo.meta.expiresAtMs)}
-          </span>
-        ) : null}
-      </div>
-
-      {stateInfo.status === NOTIFICATION_STATES.PERMISSION_DENIED && (
+      {isUnsupported && (
         <p className="notif-guidance" role="note">
-          To re-enable notifications, open your browser&apos;s Site Settings for this
-          page and change Notifications from Block to Allow, then reload.
+          {!secureContext
+            ? "Open ZeroVis over a secure HTTPS connection to turn on notifications."
+            : "Your browser doesn't support device notifications."}
         </p>
       )}
 
-      {stateInfo.capabilities?.ios && !isStandalone && (
+      {!isUnsupported && isDenied && (
         <p className="notif-guidance" role="note">
-          <strong>iPhone / iPad Installation:</strong> Tap the Share button in Safari,
-          choose <em>Add to Home Screen</em>, and launch ZeroVis from your Home Screen
-          before enabling push notifications.
+          To turn on alerts, allow notifications for ZeroVis in your browser settings
+          and reload the page.
         </p>
       )}
 
@@ -353,32 +431,34 @@ export default function NotificationSettings({
         </p>
       )}
 
-      <div className="notif-actions">
-        {!isActive && !needsRecovery && (
-          <button
-            type="button"
-            className="notif-btn notif-btn-primary"
-            onClick={() => void handleEnable()}
-            disabled={
-              busy ||
-              !capSupported ||
-              !backendEnabled ||
-              stateInfo.status === NOTIFICATION_STATES.PERMISSION_DENIED
-            }
-          >
-            {busy ? "Working..." : "Enable Notifications"}
-          </button>
-        )}
+      <div className="notif-user-actions">
+        <button
+          type="button"
+          className="notif-btn notif-btn-sage"
+          onClick={() => void handleTestNotification()}
+          disabled={busy || isUnsupported || isDenied}
+        >
+          {busy ? "Sending..." : "Test Notification"}
+        </button>
 
-        {isActive && (
+        <button
+          type="button"
+          className="notif-btn notif-btn-ghost"
+          onClick={() => void handleInstallPwa()}
+          disabled={busy || isStandalone}
+        >
+          {isStandalone ? "ZeroVis Installed" : "Install ZeroVis"}
+        </button>
+
+        {isRemoteActive && (
           <>
             <button
               type="button"
-              className="notif-btn notif-btn-primary"
-              onClick={() => void handleUpdate()}
+              className="notif-btn notif-btn-secondary"
+              onClick={() => void handleUpdatePreferences()}
               disabled={busy}
             >
-              {busy ? "Updating..." : "Save Preferences & Renew"}
+              Save Preferences
             </button>
             <button
               type="button"
@@ -386,7 +466,7 @@ export default function NotificationSettings({
               onClick={() => void handleDisable()}
               disabled={busy}
             >
-              Disable Notifications
+              Disable Alerts
             </button>
           </>
         )}
@@ -397,9 +477,9 @@ export default function NotificationSettings({
               type="button"
               className="notif-btn notif-btn-warn"
               onClick={() => void handleRecover()}
-              disabled={busy || !capSupported || !backendEnabled}
+              disabled={busy || !backendEnabled || isUnsupported || isDenied}
             >
-              {busy ? "Recovering..." : "Recover Notifications"}
+              Refresh Alerts
             </button>
             <button
               type="button"
@@ -407,31 +487,9 @@ export default function NotificationSettings({
               onClick={() => void handleDisable()}
               disabled={busy}
             >
-              Disable Notifications
+              Disable Alerts
             </button>
           </>
-        )}
-
-        {installPromptEvent && !isStandalone && (
-          <button
-            type="button"
-            className="notif-btn notif-btn-outline"
-            onClick={() => void handleInstallPwa()}
-            disabled={busy}
-          >
-            Install ZeroVis App
-          </button>
-        )}
-
-        {import.meta.env.DEV && (
-          <button
-            type="button"
-            className="notif-btn notif-btn-outline"
-            onClick={() => void handleLocalDemo()}
-            disabled={busy}
-          >
-            Test Local Notification (Dev)
-          </button>
         )}
       </div>
     </section>

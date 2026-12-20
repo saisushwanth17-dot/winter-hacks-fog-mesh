@@ -10,8 +10,9 @@ import time
 import uuid
 from typing import Any, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from backend.consensus.decay import evaluate_segment_consensus
@@ -39,21 +40,16 @@ from backend.shared.models import (
     validate_hazard_event,
     validate_telemetry_timestamp,
 )
-from backend.voice.polly_service import synthesize_voice_alert
+from backend.voice.polly_service import (
+    classify_polly_error,
+    get_polly_runtime_status,
+    synthesize_voice_alert,
+)
 
 
-def _ensure_local_polly_mode() -> None:
-    """Default to MOCK_POLLY=true only when no AWS credentials are configured."""
-    if "MOCK_POLLY" in os.environ:
-        return
-    try:
-        import boto3
-
-        creds = boto3.Session().get_credentials()
-        if creds is None:
-            os.environ["MOCK_POLLY"] = "true"
-    except Exception:
-        os.environ["MOCK_POLLY"] = "true"
+def _resolve_local_polly_status(verify_auth: bool = False) -> dict[str, Any]:
+    """Inspect real AWS authentication & MOCK_POLLY state without mutating os.environ."""
+    return get_polly_runtime_status(verify_auth=verify_auth)
 
 
 class TelemetryBody(BaseModel):
@@ -88,6 +84,7 @@ class VoiceAlertBody(BaseModel):
     recommendedSpeedKmph: float = Field(default=25, gt=0, le=250)
     locationName: Optional[str] = None
     timeOfDay: Optional[str] = None
+    text: Optional[str] = Field(default=None, max_length=480)
 
 
 class InMemoryStore:
@@ -138,6 +135,10 @@ app.add_middleware(
         "Authorization",
         "X-Reset-Token",
         "X-Telemetry-Ingest-Token",
+    ],
+    expose_headers=[
+        "X-ZeroVis-Polly-Mode",
+        "X-ZeroVis-Polly-Reason",
     ],
 )
 
@@ -549,9 +550,36 @@ def reset_corridor(corridorId: str, request: Request) -> dict[str, Any]:
     ).to_dict()
 
 
-@app.post("/voice/alert")
-def post_voice_alert(payload: VoiceAlertBody) -> dict[str, Any]:
-    _ensure_local_polly_mode()
+@app.get("/voice/status")
+def get_voice_status() -> dict[str, Any]:
+    """Non-secret diagnostic endpoint verifying real Amazon Polly auth readiness."""
+    return _resolve_local_polly_status(verify_auth=True)
+
+
+@app.post("/voice/alert", response_model=None)
+def post_voice_alert(payload: VoiceAlertBody, response: Response) -> dict[str, Any] | JSONResponse:
+    # Only mock when MOCK_POLLY=true is explicitly opted into; never fake audio on missing creds.
+    explicit_mock = os.getenv("MOCK_POLLY", "").strip().lower() in {"1", "true", "yes", "on"}
+    if explicit_mock:
+        polly_mode = "mock"
+        polly_reason: Optional[str] = "mock_mode_enabled"
+    else:
+        status_info = _resolve_local_polly_status(verify_auth=False)
+        if not status_info.get("credentialsConfigured"):
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "AWS credentials are not configured on the backend for Amazon Polly.",
+                    "code": "aws_credentials_missing",
+                },
+                headers={
+                    "X-ZeroVis-Polly-Mode": "error",
+                    "X-ZeroVis-Polly-Reason": "aws_credentials_missing",
+                },
+            )
+        polly_mode = "live"
+        polly_reason = None
+
     try:
         result = synthesize_voice_alert(
             corridor_id=payload.corridorId,
@@ -560,18 +588,26 @@ def post_voice_alert(payload: VoiceAlertBody) -> dict[str, Any]:
             language=payload.language,
             distance_meters=payload.distanceMeters,
             recommended_speed_kmph=payload.recommendedSpeedKmph,
+            force_mock=explicit_mock,
+            announcement_text=payload.text,
         )
-        if payload.locationName or payload.timeOfDay:
-            loc = (payload.locationName or payload.corridorId).split("(")[0].strip()
-            tod = (payload.timeOfDay or "").strip()
-            if payload.language == "hi-IN":
-                prefix = f"{tod + ' की सूचना, ' if tod else ''}{loc} के पास। "
-            else:
-                prefix = f"{tod.capitalize() + ' alert ' if tod else 'Alert '}near {loc}. "
-            result["alertText"] = f"{prefix}{result['alertText']}"
-        return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        http_status, err_code, safe_msg = classify_polly_error(exc)
+        return JSONResponse(
+            status_code=http_status,
+            content={"error": safe_msg, "code": err_code},
+            headers={
+                "X-ZeroVis-Polly-Mode": "error",
+                "X-ZeroVis-Polly-Reason": err_code,
+            },
+        )
+
+    response.headers["X-ZeroVis-Polly-Mode"] = polly_mode
+    if polly_reason:
+        response.headers["X-ZeroVis-Polly-Reason"] = polly_reason
+    return result
 
 
 @app.get("/corridor/weather")

@@ -5,35 +5,22 @@ import {
   getRegionalDestinations,
   snapStopsToRoute,
 } from "../data/corridorRoutes";
-import { requestVoiceAlert } from "../services/apiClient";
 import {
   FREIGHT_DESTINATIONS,
   encodeGeohash6,
   fetchHighwayRoute,
   searchPlaces,
 } from "../services/routingAndMapService";
+import { appendLocalHistoryRecord } from "../services/notificationStorage";
+import { shouldDeliverNotification } from "../services/settingsStore";
 import {
-  LocalDriverAudioPreview,
-  POLLY_VOICE_PROFILES,
-  isPlayablePollyAudio,
+  AUDIO_PRIORITIES,
+  formatVoiceDiagnosticMessage,
+  getAlertPriority,
+  getLocalPollyMp3Url,
+  getSharedAudioManager,
 } from "../services/voiceHudService";
 import CorridorMapView from "./CorridorMapView";
-
-function getCurrentTimeOfDay(language) {
-  const hr = new Date().getHours();
-  if (language === "HI") {
-    if (hr < 7) return "तड़के सुबह";
-    if (hr < 12) return "सुबह";
-    if (hr < 17) return "दोपहर";
-    if (hr < 21) return "शाम";
-    return "रात";
-  }
-  if (hr < 7) return "early morning";
-  if (hr < 12) return "morning";
-  if (hr < 17) return "afternoon";
-  if (hr < 21) return "evening";
-  return "night";
-}
 
 function computeBearingDeg(p1, p2) {
   if (!p1 || !p2) return 0;
@@ -77,9 +64,23 @@ export default function DriverCopilotView({
   gpsState,
   onOpenRouteTab,
   onVoiceTelemetry,
+  voiceSettings = null,
+  onToggleVoiceGuidance = null,
+  backendStatus = "CONNECTING",
+  getLastSpokenAlertKey = null,
+  setLastSpokenAlertKey = null,
+  notificationSettings = null,
+  onHistoryUpdated,
   installPromptEvent,
   onClearInstallPrompt,
 }) {
+  const voiceGuidance = voiceSettings ? voiceSettings.voiceGuidance !== false : true;
+  const voiceVolume =
+    voiceSettings && typeof voiceSettings.volume === "number" ? voiceSettings.volume : 1;
+  const voiceSoundEnabled = voiceSettings ? voiceSettings.soundEnabled !== false : true;
+  const repeatCritical = Boolean(voiceSettings?.repeatCritical);
+  const announcementStyle = voiceSettings?.announcementStyle || "detailed";
+  const [voiceNotice, setVoiceNotice] = useState({ tone: "", text: "" });
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState(FREIGHT_DESTINATIONS);
   const [rerouteCoords, setRerouteCoords] = useState(null);
@@ -95,10 +96,6 @@ export default function DriverCopilotView({
   );
 
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [voiceError, setVoiceError] = useState(null);
-  const audioRef = useRef(null);
-  const voiceReqTokenRef = useRef(0);
-  const isMountedRef = useRef(true);
   const lastRoutedOriginRef = useRef("");
   const visitedStopIndicesRef = useRef(new Set());
   const simRerouteDoneRef = useRef(false);
@@ -106,6 +103,32 @@ export default function DriverCopilotView({
   const mapShellRef = useRef(null);
   const triggerVoiceRef = useRef(null);
   const lastNotifiedRiskRef = useRef("CLEAR");
+  const localLastAlertRef = useRef({ key: "", lastSpokenAt: 0 });
+  const readLastAlertKey = useCallback(
+    () => (getLastSpokenAlertKey ? getLastSpokenAlertKey() : localLastAlertRef.current.key),
+    [getLastSpokenAlertKey]
+  );
+  const writeLastAlertKey = useCallback(
+    (key) => {
+      if (setLastSpokenAlertKey) {
+        setLastSpokenAlertKey(key);
+      } else {
+        localLastAlertRef.current = { key: key || "", lastSpokenAt: key ? Date.now() : 0 };
+      }
+    },
+    [setLastSpokenAlertKey]
+  );
+  const copilotMountedRef = useRef(true);
+  const prevArmedRef = useRef(armed);
+  const prevVoiceGuidanceRef = useRef(voiceGuidance);
+  const prevLanguageRef = useRef(language);
+  const armedRef = useRef(armed);
+  const voiceGuidanceRef = useRef(voiceGuidance);
+
+  useEffect(() => {
+    armedRef.current = armed;
+    voiceGuidanceRef.current = voiceGuidance;
+  }, [armed, voiceGuidance]);
 
   const corridor =
     CORRIDOR_CATALOG[corridorId] || CORRIDOR_CATALOG["yamuna-expressway"];
@@ -154,12 +177,20 @@ export default function DriverCopilotView({
     }
   }, [driveMode, gpsState.position, selectedDestination, handleSelectDestination]);
 
-  const getEngine = useCallback(() => {
-    if (!audioRef.current) {
-      audioRef.current = new LocalDriverAudioPreview();
-    }
-    return audioRef.current;
-  }, []);
+  const getEngine = useCallback(() => getSharedAudioManager(), []);
+
+  useEffect(() => {
+    copilotMountedRef.current = true;
+    const unsubscribe = getEngine().subscribeState((snapshot) => {
+      if (copilotMountedRef.current) {
+        setIsSpeaking(snapshot.isSpeaking);
+      }
+    });
+    return () => {
+      copilotMountedRef.current = false;
+      unsubscribe();
+    };
+  }, [getEngine]);
 
   const isDriving = driveMode !== "PLAN";
   const effectiveGeohash = simGeohash || activeGeohash;
@@ -190,9 +221,15 @@ export default function DriverCopilotView({
     return liveMapRisk;
   }, [driveMode, simProgress, simPatchLevel, liveMapRisk]);
 
-  // Trigger real PWA Notification when fog hazard escalates and permission is granted
+  // Trigger real local browser notification respecting user Notification Preferences
   const firePwaNotification = useCallback(
-    async (title, body) => {
+    async (title, body, { category = "fog", severity = "PATCHY_FOG" } = {}) => {
+      const decision = shouldDeliverNotification({
+        notifications: notificationSettings,
+        category,
+        severity,
+      });
+      if (!decision.allowed) return;
       if (typeof window === "undefined" || typeof Notification === "undefined") return;
       if (Notification.permission !== "granted") return;
       try {
@@ -204,14 +241,31 @@ export default function DriverCopilotView({
             badge: "/icons/icon-192.png",
             tag: "zerovis-fog-alert",
           });
-          return;
+        } else {
+          new Notification(title, { body, icon: "/icons/icon-192.png" });
         }
-        new Notification(title, { body, icon: "/icons/icon-192.png" });
+        const nowMs = Date.now();
+        const history = await appendLocalHistoryRecord({
+          eventId: `${corridorId}#${activeGeohash}#v1#g0#${severity}#local-${nowMs}`,
+          title,
+          body,
+          severity,
+          category,
+          source: "local",
+          corridorId,
+          geohash: activeGeohash,
+          language: language === "HI" ? "hi-IN" : "en-IN",
+          occurredAtMs: nowMs,
+          expiresAtMs: nowMs + 180_000,
+          receivedAtMs: nowMs,
+          simulation: driveMode === "SIM",
+        });
+        onHistoryUpdated?.(history);
       } catch {
-        // Ignore if browser blocks background notification in current state
+        // Ignore if browser blocks notification in current state
       }
     },
-    []
+    [notificationSettings, corridorId, activeGeohash, language, driveMode, onHistoryUpdated]
   );
 
   useEffect(() => {
@@ -221,24 +275,42 @@ export default function DriverCopilotView({
     }
     if (lastNotifiedRiskRef.current !== effectiveRisk) {
       lastNotifiedRiskRef.current = effectiveRisk;
-      void firePwaNotification(
-        effectiveRisk === "PILEUP_RISK"
-          ? "ZeroVis: Severe Pile-up Risk Ahead"
-          : "ZeroVis: Patchy Fog Ahead",
-        `Slow to ${effectiveRisk === "PILEUP_RISK" ? 25 : 45} km/h on ${selectedDestination?.name || corridor.name}.`
-      );
+      const isCritical = effectiveRisk === "PILEUP_RISK";
+      const loc = selectedDestination?.name || corridor.name;
+      const title =
+        language === "HI"
+          ? isCritical
+            ? "ZeroVis: आगे गंभीर टक्कर जोखिम"
+            : "ZeroVis: आगे आंशिक कोहरा"
+          : isCritical
+            ? "ZeroVis: Severe Pile-up Risk Ahead"
+            : "ZeroVis: Patchy Fog Ahead";
+      const body =
+        language === "HI"
+          ? `${loc} पर गति ${isCritical ? 25 : 45} किमी/घंटा रखें।`
+          : `Slow to ${isCritical ? 25 : 45} km/h on ${loc}.`;
+      void firePwaNotification(title, body, {
+        category: isCritical ? "pileup" : "fog",
+        severity: effectiveRisk,
+      });
     }
-  }, [effectiveRisk, firePwaNotification, selectedDestination?.name, corridor.name]);
+  }, [effectiveRisk, firePwaNotification, selectedDestination?.name, corridor.name, language]);
 
   const handleEnablePwaAlerts = async () => {
     if (typeof Notification === "undefined") return;
     const result = await Notification.requestPermission();
     setNotifPerm(result);
     if (result === "granted") {
-      void firePwaNotification(
-        "ZeroVis Fog Alerts Active",
-        "You will receive hands-free & push warnings for fog pockets ahead."
-      );
+      const title =
+        language === "HI" ? "ZeroVis कोहरा अलर्ट चालू" : "ZeroVis Fog Alerts Active";
+      const body =
+        language === "HI"
+          ? "आगे के कोहरे और सुरक्षा खतरों के लिए आपको अलर्ट मिलेंगे।"
+          : "You will receive alerts for fog pockets and safety hazards ahead.";
+      void firePwaNotification(title, body, {
+        category: "highwayHazard",
+        severity: "PATCHY_FOG",
+      });
     }
   };
 
@@ -255,105 +327,93 @@ export default function DriverCopilotView({
   const guidelines = HMV_FOG_GUIDELINES[effectiveRisk] || HMV_FOG_GUIDELINES.CLEAR;
   const hmvSafeSpeed = Math.min(recommendedSpeed || 60, guidelines.safeSpeedKmph);
 
-  const triggerAlertVoice = useCallback(async () => {
-    const reqToken = ++voiceReqTokenRef.current;
-    const engine = getEngine();
-    const profile = POLLY_VOICE_PROFILES[language] || POLLY_VOICE_PROFILES.EN;
-    const timeOfDay = getCurrentTimeOfDay(language);
-    const locationName = selectedDestination?.name || corridor.name;
-
-    setVoiceError(null);
-
-    try {
-      const resp = await requestVoiceAlert({
-        corridorId,
-        geohash: activeGeohash,
-        state: effectiveRisk,
-        language: profile.languageCode,
-        distanceMeters: visibilityMeters > 0 ? Math.max(50, visibilityMeters) : 400,
-        recommendedSpeedKmph: Math.max(1, Math.min(250, hmvSafeSpeed)),
-        locationName,
-        timeOfDay,
-      });
-
-      if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
+  const triggerAlertVoice = useCallback(
+    ({ manual = false, allowDuplicate = false } = {}) => {
+      if (!voiceGuidanceRef.current) {
+        if (manual && copilotMountedRef.current) {
+          setVoiceNotice({
+            tone: "warn",
+            text: "Voice announcements are muted. Turn Voice ON to hear alerts.",
+          });
+        }
+        return;
+      }
+      if (voiceVolume <= 0.005) {
+        if (copilotMountedRef.current) {
+          setVoiceNotice({
+            tone: "warn",
+            text: "Alert volume is set to 0% in Settings.",
+          });
+        }
         return;
       }
 
-      if (!isPlayablePollyAudio(resp)) {
-        engine.stop();
-        setIsSpeaking(false);
-        const msg =
-          "Amazon Polly returned placeholder/mock audio (no playable MP3). Configure AWS Polly credentials for spoken alerts.";
-        setVoiceError(msg);
-        onVoiceTelemetry?.({
-          voiceStatus: "MOCK",
-          voiceId: resp?.voiceId || null,
-          voiceLatencyMs: resp?.latencyMs ?? null,
-          voiceCached: Boolean(resp?.cached),
-          voiceError: msg,
-        });
-        return;
+      const manager = getEngine();
+      const audioUrl = getLocalPollyMp3Url(language);
+      const priority = manual ? AUDIO_PRIORITIES.GENERAL_INFO : getAlertPriority(effectiveRisk);
+      const dedupeKey = manual
+        ? `local-mp3-test-${language}`
+        : `${effectiveRisk}|${effectiveGeohash}|${language}`;
+
+      if (manual && manager.isSpeaking) {
+        manager.stopAll();
       }
 
-      const playResult = await engine.playAudioBase64({
-        audioBase64: resp.audioBase64,
+      const result = manager.enqueue({
+        audioUrl,
+        language,
         risk: effectiveRisk,
-        onStateChange: (speakingNow) => {
-          if (isMountedRef.current) {
-            setIsSpeaking(speakingNow);
+        priority,
+        dedupeKey,
+        manual,
+        allowDuplicate,
+        volume: voiceVolume,
+        soundEnabled: voiceSoundEnabled,
+        onStart: () => {
+          onVoiceTelemetry?.({
+            voiceId: `Kajal MP3 (${language})`,
+            voiceLatencyMs: 0,
+            voiceCached: true,
+            voiceFallback: true,
+          });
+          if (copilotMountedRef.current) {
+            setVoiceNotice({
+              tone: "info",
+              text:
+                language === "HI"
+                  ? "VOICE: KAJAL · HINDI (HI-IN)"
+                  : "VOICE: KAJAL · ENGLISH (EN-IN)",
+            });
+          }
+        },
+        onError: (code) => {
+          if (copilotMountedRef.current && code !== "unavailable") {
+            setVoiceNotice({
+              tone: "warn",
+              text: formatVoiceDiagnosticMessage(code, language, code),
+            });
           }
         },
       });
 
-      if (
-        !isMountedRef.current ||
-        voiceReqTokenRef.current !== reqToken ||
-        playResult === "cancelled"
-      ) {
-        return;
+      if (result.action === "queued" && copilotMountedRef.current) {
+        setVoiceNotice({
+          tone: "info",
+          text: "Announcement queued — will play after the current clip finishes.",
+        });
       }
+    },
+    [
+      voiceVolume,
+      voiceSoundEnabled,
+      effectiveGeohash,
+      effectiveRisk,
+      getEngine,
+      language,
+      onVoiceTelemetry,
+    ]
+  );
 
-      setVoiceError(null);
-      onVoiceTelemetry?.({
-        voiceStatus: "CONNECTED",
-        voiceId: resp.voiceId || "Kajal",
-        voiceLatencyMs: resp.latencyMs,
-        voiceCached: Boolean(resp.cached),
-        voiceError: null,
-      });
-    } catch (err) {
-      if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
-        return;
-      }
-      engine.stop();
-      setIsSpeaking(false);
-      const msg =
-        err?.message ||
-        "Amazon Polly synthesis failed. Verify backend API connectivity and AWS credentials.";
-      setVoiceError(`Polly voice alert unavailable: ${msg}`);
-      onVoiceTelemetry?.({
-        voiceStatus: "ERROR",
-        voiceId: null,
-        voiceLatencyMs: null,
-        voiceCached: false,
-        voiceError: msg,
-      });
-    }
-  }, [
-    activeGeohash,
-    corridor.name,
-    corridorId,
-    effectiveRisk,
-    getEngine,
-    hmvSafeSpeed,
-    language,
-    onVoiceTelemetry,
-    selectedDestination?.name,
-    visibilityMeters,
-  ]);
-
-  const spokenKeysRef = useRef(new Set());
   const simPatchLevelRef = useRef(simPatchLevel);
   const safeStopsRef = useRef(safeStops);
   const corridorHavensRef = useRef(corridor.safeHavens);
@@ -374,41 +434,70 @@ export default function DriverCopilotView({
     triggerVoiceRef.current = triggerAlertVoice;
   }, [triggerAlertVoice]);
 
+  // Stop playback on explicit DISARM, MUTE, or language change
   useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      voiceReqTokenRef.current += 1;
-      audioRef.current?.stop();
-    };
-  }, []);
+    const manager = getEngine();
+    if (prevArmedRef.current && !armed) {
+      manager.stopAll();
+      writeLastAlertKey("");
+    } else if (prevVoiceGuidanceRef.current && !voiceGuidance) {
+      manager.stopAll();
+    } else if (prevLanguageRef.current !== language) {
+      manager.stopAll();
+      writeLastAlertKey("");
+    }
+    prevArmedRef.current = armed;
+    prevVoiceGuidanceRef.current = voiceGuidance;
+    prevLanguageRef.current = language;
+  }, [armed, voiceGuidance, language, getEngine, writeLastAlertKey]);
 
   useEffect(() => {
-    if (!armed) {
-      voiceReqTokenRef.current += 1;
-      spokenKeysRef.current.clear();
-      getEngine().stop();
-      setIsSpeaking(false);
-      setVoiceError(null);
+    if (!armed || !voiceGuidance) {
       return;
     }
-    const key = `${effectiveRisk}:${language}`;
-    if (
-      (effectiveRisk === "PILEUP_RISK" || effectiveRisk === "PATCHY_FOG") &&
-      !spokenKeysRef.current.has(key)
-    ) {
-      spokenKeysRef.current.add(key);
-      void triggerVoiceRef.current?.();
+    if (effectiveRisk !== "PILEUP_RISK" && effectiveRisk !== "PATCHY_FOG") {
+      writeLastAlertKey("");
+      return;
     }
-  }, [armed, effectiveRisk, language, getEngine]);
+    const key = `${effectiveRisk}|${effectiveGeohash}|${language}`;
+    if (readLastAlertKey() === key) {
+      return;
+    }
+    writeLastAlertKey(key);
+    void triggerVoiceRef.current?.();
+  }, [
+    armed,
+    voiceGuidance,
+    effectiveRisk,
+    effectiveGeohash,
+    language,
+    readLastAlertKey,
+    writeLastAlertKey,
+  ]);
+
+  useEffect(() => {
+    if (!armed || !voiceGuidance || !repeatCritical || effectiveRisk !== "PILEUP_RISK") {
+      return undefined;
+    }
+    const intervalId = window.setInterval(() => {
+      if (isSpeakingRef.current) return;
+      void triggerVoiceRef.current?.({ allowDuplicate: true });
+    }, 25000);
+    return () => window.clearInterval(intervalId);
+  }, [armed, voiceGuidance, repeatCritical, effectiveRisk]);
 
   const scrollToMapTop = () => {
     try {
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const behavior = reduced ? "auto" : "smooth";
       if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        window.scrollTo({ top: 0, behavior });
       }
       if (typeof mapShellRef.current?.scrollIntoView === "function") {
-        mapShellRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+        mapShellRef.current.scrollIntoView({ behavior, block: "start" });
       }
     } catch {
       // Ignore in headless jsdom
@@ -420,7 +509,7 @@ export default function DriverCopilotView({
     setRerouteCoords(null);
     gpsState.startGps();
     if (!armed) {
-      getEngine().ensureAudioContext();
+      getEngine().unlockAudio();
       onToggleArm();
     }
     scrollToMapTop();
@@ -436,7 +525,7 @@ export default function DriverCopilotView({
     visitedStopIndicesRef.current.clear();
     simRerouteDoneRef.current = false;
     if (!armed) {
-      getEngine().ensureAudioContext();
+      getEngine().unlockAudio();
       onToggleArm();
     }
     scrollToMapTop();
@@ -467,16 +556,18 @@ export default function DriverCopilotView({
   }, [isSpeaking]);
 
   const playSoftSimTick = useCallback(() => {
+    if (!armed || !voiceSoundEnabled || voiceVolume <= 0.005) return;
     try {
       const ctx = getEngine().ensureAudioContext();
-      if (!ctx) return;
+      if (!ctx || ctx.state !== "running") return;
       const now = ctx.currentTime;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
+      const peak = Math.max(0.001, 0.015 * voiceVolume);
       osc.type = "sine";
       osc.frequency.setValueAtTime(380, now);
       gain.gain.setValueAtTime(0.0005, now);
-      gain.gain.exponentialRampToValueAtTime(0.015, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(peak, now + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.0005, now + 0.05);
       osc.connect(gain);
       gain.connect(ctx.destination);
@@ -485,7 +576,7 @@ export default function DriverCopilotView({
     } catch {
       // Ignore if audio context unavailable
     }
-  }, [getEngine]);
+  }, [armed, voiceSoundEnabled, voiceVolume, getEngine]);
 
   // Smooth simulated truck drive along the actual OSRM route (waits at each snapped stop & voice alerts)
   useEffect(() => {
@@ -578,21 +669,66 @@ export default function DriverCopilotView({
   const handleArmToggle = () => {
     const engine = getEngine();
     if (!armed) {
-      engine.ensureAudioContext();
+      engine.unlockAudio();
+      if (!voiceGuidance) {
+        setVoiceNotice({
+          tone: "warn",
+          text: "Voice announcements are muted.",
+        });
+      } else {
+        setVoiceNotice({ tone: "", text: "" });
+      }
     } else {
-      engine.stop();
+      engine.stopAll();
+      writeLastAlertKey("");
       setIsSpeaking(false);
+      setVoiceNotice({ tone: "", text: "" });
     }
     onToggleArm();
+  };
+
+  const handleCopilotMuteToggle = () => {
+    const engine = getEngine();
+    if (voiceGuidance) {
+      engine.stopAll();
+      setIsSpeaking(false);
+      setVoiceNotice({ tone: "info", text: "Voice announcements muted." });
+    } else {
+      engine.unlockAudio();
+      setVoiceNotice({ tone: "", text: "" });
+    }
+    onToggleVoiceGuidance?.(!voiceGuidance);
   };
 
   // Destination Onboarding Screen (prevents abrupt hardcoded corridor start)
   if (!selectedDestination) {
     return (
       <div className="onboarding-shell">
+        <section
+          className="copilot-intro"
+          aria-labelledby="zerovis-intro-heading"
+        >
+          <p className="copilot-intro-eyebrow">
+            ZERO VISIBILITY. ZERO COMPROMISE.
+          </p>
+          <h1 id="zerovis-intro-heading" className="copilot-intro-heading">
+            See the road. Predict the risk. Travel safer.
+          </h1>
+          <p className="copilot-intro-description">
+            ZeroVis is an intelligent expressway safety platform that combines
+            visibility intelligence, highway hazard monitoring and route-aware
+            driver assistance to help drivers make safer travel decisions.
+          </p>
+          <ul className="copilot-intro-labels" aria-label="Platform capabilities">
+            <li>Visibility Intelligence</li>
+            <li>Highway Risk Awareness</li>
+            <li>Smart Route Assistance</li>
+          </ul>
+        </section>
+
         <div className="onboarding-card">
           <span className="onboarding-kicker">ZEROVIS · HEAVY VEHICLE CO-PILOT</span>
-          <h1 className="onboarding-title">Where are you heading?</h1>
+          <h2 className="onboarding-title">Where are you heading?</h2>
           <p className="onboarding-sub">
             Select your destination to scan live satellite fog visibility, highway
             GeoHash alerts, and safe truck lay-bys along your route.
@@ -979,7 +1115,11 @@ export default function DriverCopilotView({
           </div>
         </div>
 
-        {/* Plan View vs Active Driving Mode */}
+        {/* Plan View vs Active Driving Mode (smooth fade/slide switch) */}
+        <div
+          key={isDriving ? "driving" : "plan"}
+          className="copilot-mode-panel"
+        >
         {!isDriving ? (
           <>
             <div className="copilot-speed-row">
@@ -1102,12 +1242,6 @@ export default function DriverCopilotView({
               </div>
             </div>
 
-            {voiceError && (
-              <div className="api-error-text" role="alert">
-                {voiceError}
-              </div>
-            )}
-
             {/* Primary Hands-Free Voice Co-Pilot Controls */}
             <div className="copilot-cta-row">
               <div className="copilot-lang-toggle" role="group" aria-label="Voice language">
@@ -1144,12 +1278,40 @@ export default function DriverCopilotView({
               <button
                 type="button"
                 className="copilot-test-btn"
-                disabled={!armed}
-                onClick={() => void triggerAlertVoice()}
-                title={armed ? "Hear current Polly voice alert" : "Arm voice first"}
+                disabled={!armed || !voiceGuidance || voiceVolume <= 0.005}
+                aria-label="Test voice alert"
+                onClick={() => {
+                  getEngine().unlockAudio();
+                  void triggerAlertVoice({ manual: true, allowDuplicate: true });
+                }}
+                title={
+                  !armed
+                    ? "Arm voice first"
+                    : !voiceGuidance
+                      ? "Unmute voice first"
+                      : voiceVolume <= 0.005
+                        ? "Increase Alert volume in Settings first"
+                        : "Play voice safety alert"
+                }
               >
                 ▶
               </button>
+
+              {onToggleVoiceGuidance && (
+                <button
+                  type="button"
+                  className={`copilot-mute-btn ${voiceGuidance ? "" : "is-muted"}`}
+                  aria-pressed={!voiceGuidance}
+                  onClick={handleCopilotMuteToggle}
+                  title={
+                    voiceGuidance
+                      ? "Mute voice announcements"
+                      : "Unmute voice announcements"
+                  }
+                >
+                  {voiceGuidance ? "🔊" : "🔇"}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1160,8 +1322,17 @@ export default function DriverCopilotView({
                 End
               </button>
             </div>
+            {voiceNotice.text && (
+              <p
+                className={`hud-audio-status tone-${voiceNotice.tone || "info"}`}
+                role="status"
+              >
+                {voiceNotice.text}
+              </p>
+            )}
           </>
         )}
+        </div>
       </section>
     </div>
   );

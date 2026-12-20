@@ -7,7 +7,7 @@
 const rawBaseUrl = import.meta.env?.VITE_API_BASE_URL || "http://localhost:8000";
 export const API_BASE_URL = String(rawBaseUrl).replace(/\/+$/, "");
 
-async function requestJson(path, options = {}, timeoutMs = 6000) {
+async function requestJson(path, options = {}, timeoutMs = 6000, includeHeaders = false) {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
@@ -33,9 +33,16 @@ async function requestJson(path, options = {}, timeoutMs = 6000) {
       const msg = data?.error || data?.detail || `HTTP ${response.status}`;
       const error = new Error(msg);
       error.status = response.status;
+      error.code =
+        data?.code ||
+        response.headers.get("x-zerovis-polly-reason") ||
+        null;
       throw error;
     }
 
+    if (includeHeaders) {
+      return { data, headers: response.headers };
+    }
     return data;
   } finally {
     window.clearTimeout(timer);
@@ -109,7 +116,11 @@ export function resetCorridor(corridorId = "yamuna-expressway", resetToken = "")
   );
 }
 
-export function requestVoiceAlert({
+export function getVoiceStatus() {
+  return requestJson("/voice/status", { method: "GET" }, 3500);
+}
+
+export async function requestVoiceAlert({
   corridorId = "yamuna-expressway",
   geohash,
   state,
@@ -118,8 +129,9 @@ export function requestVoiceAlert({
   recommendedSpeedKmph = 25,
   locationName,
   timeOfDay,
+  text,
 }) {
-  return requestJson(
+  const { data, headers } = await requestJson(
     "/voice/alert",
     {
       method: "POST",
@@ -132,8 +144,16 @@ export function requestVoiceAlert({
         recommendedSpeedKmph,
         ...(locationName ? { locationName } : {}),
         ...(timeOfDay ? { timeOfDay } : {}),
+        ...(text ? { text } : {}),
       }),
     },
-    8000
+    10000,
+    true
   );
+
+  return {
+    ...data,
+    pollyMode: headers?.get?.("x-zerovis-polly-mode") || null,
+    pollyReason: headers?.get?.("x-zerovis-polly-reason") || null,
+  };
 }

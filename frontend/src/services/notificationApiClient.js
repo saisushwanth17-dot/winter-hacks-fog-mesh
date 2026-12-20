@@ -44,6 +44,7 @@ async function requestNotificationJson(
     if (!resp.ok) {
       const msg =
         (data && typeof data.error === "string" && data.error) ||
+        (data && typeof data.detail === "string" && data.detail) ||
         `HTTP ${resp.status}`;
       const error = new Error(msg);
       error.status = resp.status;

@@ -81,11 +81,27 @@ function openHistoryDb(idbFactory = typeof indexedDB !== "undefined" ? indexedDB
 }
 
 function sanitizeHistoryRecord(record) {
+  const eventId = String(record.eventId);
+  const inferredSource =
+    record.source === "local" || record.source === "remote"
+      ? record.source
+      : /#(local|demo)-/.test(eventId)
+        ? "local"
+        : "remote";
+  const inferredCategory =
+    typeof record.category === "string" && record.category.trim()
+      ? record.category.trim()
+      : record.severity === "PILEUP_RISK"
+        ? "pileup"
+        : "fog";
+
   return {
-    eventId: String(record.eventId),
+    eventId,
     title: String(record.title || ""),
     body: String(record.body || ""),
     severity: String(record.severity || "PATCHY_FOG"),
+    category: inferredCategory,
+    source: inferredSource,
     corridorId: String(record.corridorId || ""),
     geohash: String(record.geohash || ""),
     language: String(record.language || "en-IN"),

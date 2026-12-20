@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RISK_LEVELS } from "../data/corridorConfig";
-import { DEFAULT_CORRIDOR_ID } from "../data/demoScenarios";
-import { requestVoiceAlert } from "../services/apiClient";
+import { RISK_LEVELS } from "../data/demoScenarios";
 import {
-  LocalDriverAudioPreview,
+  AUDIO_PRIORITIES,
+  POLLY_AWS_REGION,
   POLLY_VOICE_PROFILES,
   buildPollySynthesizePayload,
+  formatPollyStatusPill,
+  getAlertPriority,
+  getLocalPollyMp3Url,
   getLocalizedWarning,
-  isPlayablePollyAudio,
+  getSharedAudioManager,
 } from "../services/voiceHudService";
 
 const WAVEFORM_BAR_COUNT = 36;
+const CRITICAL_REPEAT_MS = 25000;
 
 export default function DriverAudioHud({
   armed,
@@ -22,58 +25,95 @@ export default function DriverAudioHud({
   recommendedSpeed,
   visibilityMeters,
   activeGeohash,
-  corridorId = DEFAULT_CORRIDOR_ID,
   onVoiceTelemetry,
+  voiceSettings = null,
+  onToggleVoiceGuidance = null,
+  backendStatus = "CONNECTING",
+  getLastSpokenAlertKey = null,
+  setLastSpokenAlertKey = null,
 }) {
+  const voiceGuidance = voiceSettings ? voiceSettings.voiceGuidance !== false : true;
+  const volume =
+    voiceSettings && typeof voiceSettings.volume === "number"
+      ? voiceSettings.volume
+      : 1;
+  const soundEnabled = voiceSettings ? voiceSettings.soundEnabled !== false : true;
+  const repeatCritical = Boolean(voiceSettings?.repeatCritical);
+  const announcementStyle = voiceSettings?.announcementStyle || "detailed";
+
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [isFetching, setIsFetching] = useState(false);
-  const [pollyStatus, setPollyStatus] = useState("standby"); // standby | fetching | connected | mock | error
-  const [voiceError, setVoiceError] = useState(null);
   const [showPollyPayload, setShowPollyPayload] = useState(false);
-  const [liveVoiceMeta, setLiveVoiceMeta] = useState(null);
 
   const canvasRef = useRef(null);
-  const audioEngineRef = useRef(null);
-  const prevTriggerKeyRef = useRef("");
-  const latestContextRef = useRef(null);
-  const voiceReqTokenRef = useRef(0);
-  const isMountedRef = useRef(true);
+  const localLastAlertRef = useRef({ key: "", lastSpokenAt: 0 });
+  const readLastAlertKey = useCallback(
+    () => (getLastSpokenAlertKey ? getLastSpokenAlertKey() : localLastAlertRef.current.key),
+    [getLastSpokenAlertKey]
+  );
+  const writeLastAlertKey = useCallback(
+    (key) => {
+      if (setLastSpokenAlertKey) {
+        setLastSpokenAlertKey(key);
+      } else {
+        localLastAlertRef.current = { key: key || "", lastSpokenAt: key ? Date.now() : 0 };
+      }
+    },
+    [setLastSpokenAlertKey]
+  );
 
-  const getAudioEngine = useCallback(() => {
-    if (!audioEngineRef.current) {
-      audioEngineRef.current = new LocalDriverAudioPreview();
-    }
-    return audioEngineRef.current;
-  }, []);
+  const latestContextRef = useRef(null);
+  const isMountedRef = useRef(true);
+  const isSpeakingRef = useRef(false);
+  const prevArmedRef = useRef(armed);
+  const prevVoiceGuidanceRef = useRef(voiceGuidance);
+  const prevLanguageRef = useRef(language);
+  const voiceGuidanceRef = useRef(voiceGuidance);
+
+  useEffect(() => {
+    isSpeakingRef.current = isSpeaking;
+  }, [isSpeaking]);
+
+  useEffect(() => {
+    voiceGuidanceRef.current = voiceGuidance;
+  }, [voiceGuidance]);
+
+  const getAudioManager = useCallback(() => getSharedAudioManager(), []);
+
+  // Subscribe to shared HTML Audio playback manager WITHOUT stopping audio on tab switch
+  useEffect(() => {
+    isMountedRef.current = true;
+    const manager = getAudioManager();
+    const unsubscribeState = manager.subscribeState((snapshot) => {
+      if (isMountedRef.current) {
+        setIsSpeaking(snapshot.isSpeaking);
+      }
+    });
+    return () => {
+      isMountedRef.current = false;
+      unsubscribeState();
+    };
+  }, [getAudioManager]);
 
   const riskInfo = RISK_LEVELS[risk] || RISK_LEVELS.CLEAR;
   const voiceProfile =
     POLLY_VOICE_PROFILES[language] || POLLY_VOICE_PROFILES.EN;
+  const voiceIndicatorText =
+    language === "HI"
+      ? "VOICE: KAJAL · HINDI (HI-IN)"
+      : "VOICE: KAJAL · ENGLISH (EN-IN)";
 
   const warning = useMemo(
     () =>
       getLocalizedWarning({
         risk,
         language,
-        activeGeohash: activeGeohash || "—",
-        recommendedSpeed:
-          typeof recommendedSpeed === "number" ? recommendedSpeed : undefined,
-        visibilityMeters:
-          typeof visibilityMeters === "number" ? visibilityMeters : undefined,
+        activeGeohash,
+        recommendedSpeed,
+        visibilityMeters,
+        announcementStyle,
       }),
-    [risk, language, activeGeohash, recommendedSpeed, visibilityMeters]
+    [risk, language, activeGeohash, recommendedSpeed, visibilityMeters, announcementStyle]
   );
-
-  const integrationStatusCode =
-    pollyStatus === "connected"
-      ? "AMAZON_POLLY_CONNECTED"
-      : pollyStatus === "mock"
-        ? "AMAZON_POLLY_MOCK_NO_AUDIO"
-        : pollyStatus === "error"
-          ? "AMAZON_POLLY_ERROR"
-          : pollyStatus === "fetching"
-            ? "AMAZON_POLLY_SYNTHESIZING"
-            : "AWAITING_POLLY_SYNTHESIS";
 
   const pollyPayload = useMemo(
     () =>
@@ -81,231 +121,138 @@ export default function DriverAudioHud({
         risk,
         scenario,
         language,
-        recommendedSpeed:
-          typeof recommendedSpeed === "number" ? recommendedSpeed : 90,
-        visibilityMeters:
-          typeof visibilityMeters === "number" ? visibilityMeters : 500,
-        activeGeohash: activeGeohash || "ttnf8v",
-        integrationStatus: integrationStatusCode,
+        recommendedSpeed,
+        visibilityMeters,
+        activeGeohash,
       }),
-    [
-      risk,
-      scenario,
-      language,
-      recommendedSpeed,
-      visibilityMeters,
-      activeGeohash,
-      integrationStatusCode,
-    ]
+    [risk, scenario, language, recommendedSpeed, visibilityMeters, activeGeohash]
   );
 
-  const triggerPollyVoice = useCallback(
-    async (ctx) => {
-      const reqToken = ++voiceReqTokenRef.current;
-      const engine = getAudioEngine();
-      const safeHandleState = (speakingNow) => {
-        if (isMountedRef.current) {
-          setIsSpeaking(speakingNow);
-        }
-      };
-
-      if (!ctx.activeGeohash) {
-        setPollyStatus("error");
-        setVoiceError(
-          "Amazon Polly alert skipped: no active GeoHash sector is available."
-        );
-        onVoiceTelemetry?.({
-          voiceStatus: "ERROR",
-          voiceId: null,
-          voiceLatencyMs: null,
-          voiceCached: false,
-          voiceError: "Missing GeoHash",
-        });
+  const playLocalMp3 = useCallback(
+    (ctx, { manual = false, allowDuplicate = false } = {}) => {
+      if (!voiceGuidanceRef.current || volume <= 0.005) {
         return;
       }
 
-      setIsFetching(true);
-      setPollyStatus("fetching");
-      setVoiceError(null);
+      const manager = getAudioManager();
+      const audioUrl = getLocalPollyMp3Url(ctx.language);
+      const priority = manual ? AUDIO_PRIORITIES.GENERAL_INFO : getAlertPriority(ctx.risk);
+      const dedupeKey = manual
+        ? `local-mp3-test-${ctx.language}`
+        : `${ctx.risk}|${ctx.activeGeohash}|${ctx.language}`;
 
-      try {
-        const safeVis =
-          typeof ctx.visibilityMeters === "number" && ctx.visibilityMeters > 0
-            ? Math.max(50, ctx.visibilityMeters)
-            : 400;
-        const safeSpeed =
-          typeof ctx.recommendedSpeed === "number" && ctx.recommendedSpeed > 0
-            ? Math.max(1, Math.min(250, Math.round(ctx.recommendedSpeed)))
-            : 25;
-
-        const resp = await requestVoiceAlert({
-          corridorId: ctx.corridorId,
-          geohash: ctx.activeGeohash,
-          state: ctx.risk,
-          language: ctx.languageCode,
-          distanceMeters: safeVis,
-          recommendedSpeedKmph: safeSpeed,
-        });
-
-        if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
-          return;
-        }
-
-        if (!isPlayablePollyAudio(resp)) {
-          engine.stop();
-          setIsSpeaking(false);
-          setLiveVoiceMeta(
-            resp?.alertText
-              ? { text: resp.alertText, language: ctx.language, risk: ctx.risk }
-              : null
-          );
-          setPollyStatus("mock");
-          const msg =
-            "Amazon Polly returned placeholder/mock audio (no playable MP3). Configure AWS Polly credentials for live spoken alerts.";
-          setVoiceError(msg);
-          onVoiceTelemetry?.({
-            voiceStatus: "MOCK",
-            voiceId: resp?.voiceId || null,
-            voiceLatencyMs: resp?.latencyMs ?? null,
-            voiceCached: Boolean(resp?.cached),
-            voiceError: msg,
-          });
-          return;
-        }
-
-        const playResult = await engine.playAudioBase64({
-          audioBase64: resp.audioBase64,
-          risk: ctx.risk,
-          onStateChange: safeHandleState,
-        });
-
-        if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
-          return;
-        }
-
-        if (playResult === "cancelled") {
-          return;
-        }
-
-        setLiveVoiceMeta(
-          resp.alertText
-            ? { text: resp.alertText, language: ctx.language, risk: ctx.risk }
-            : null
-        );
-        setPollyStatus("connected");
-        setVoiceError(null);
-        onVoiceTelemetry?.({
-          voiceStatus: "CONNECTED",
-          voiceId: resp.voiceId || "Kajal",
-          voiceLatencyMs: resp.latencyMs,
-          voiceCached: Boolean(resp.cached),
-          voiceError: null,
-        });
-      } catch (err) {
-        if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
-          return;
-        }
-        engine.stop();
-        setIsSpeaking(false);
-        setLiveVoiceMeta(null);
-        setPollyStatus("error");
-        const msg =
-          err?.message ||
-          "Amazon Polly synthesis failed. Verify backend API connectivity and AWS credentials.";
-        setVoiceError(`Polly voice alert unavailable: ${msg}`);
-        onVoiceTelemetry?.({
-          voiceStatus: "ERROR",
-          voiceId: null,
-          voiceLatencyMs: null,
-          voiceCached: false,
-          voiceError: msg,
-        });
-      } finally {
-        if (isMountedRef.current && voiceReqTokenRef.current === reqToken) {
-          setIsFetching(false);
-        }
+      // Stop any currently playing audio when manually triggering Test Voice so clips never overlap
+      if (manual && manager.isSpeaking) {
+        manager.stopAll();
       }
+
+      manager.enqueue({
+        audioUrl,
+        language: ctx.language,
+        risk: ctx.risk,
+        priority,
+        dedupeKey,
+        manual,
+        allowDuplicate,
+        volume,
+        soundEnabled,
+        onStart: () => {
+          onVoiceTelemetry?.({
+            voiceId: `Kajal MP3 (${ctx.language})`,
+            voiceLatencyMs: 0,
+            voiceCached: true,
+            voiceFallback: true,
+          });
+        },
+      });
     },
-    [getAudioEngine, onVoiceTelemetry]
+    [volume, soundEnabled, getAudioManager, onVoiceTelemetry]
   );
 
   useEffect(() => {
     latestContextRef.current = {
-      corridorId,
       activeGeohash,
       risk,
       language,
       languageCode: voiceProfile.languageCode,
-      visibilityMeters,
-      recommendedSpeed,
     };
-  }, [
-    corridorId,
-    activeGeohash,
-    risk,
-    language,
-    voiceProfile.languageCode,
-    visibilityMeters,
-    recommendedSpeed,
-  ]);
+  }, [activeGeohash, risk, language, voiceProfile.languageCode]);
 
-  const triggerVoiceAlert = () => {
+  const triggerTestVoice = () => {
     if (!armed || !latestContextRef.current) return;
-    void triggerPollyVoice(latestContextRef.current);
+    getAudioManager().unlockAudio();
+    playLocalMp3(latestContextRef.current, {
+      manual: true,
+      allowDuplicate: true,
+    });
   };
 
-  // Announce automatically when armed on PATCHY_FOG / PILEUP_RISK transitions or language switch
+  // Stop current audio immediately on explicit DISARM, MUTE, or language switch
   useEffect(() => {
-    const engine = getAudioEngine();
-    if (!armed) {
-      voiceReqTokenRef.current += 1;
-      engine.stop();
-      setIsSpeaking(false);
-      setIsFetching(false);
-      prevTriggerKeyRef.current = "";
+    const manager = getAudioManager();
+    if (prevArmedRef.current && !armed) {
+      manager.stopAll();
+      writeLastAlertKey("");
+    } else if (prevVoiceGuidanceRef.current && !voiceGuidance) {
+      manager.stopAll();
+    } else if (prevLanguageRef.current !== language) {
+      manager.stopAll();
+      writeLastAlertKey("");
+    }
+    prevArmedRef.current = armed;
+    prevVoiceGuidanceRef.current = voiceGuidance;
+    prevLanguageRef.current = language;
+  }, [armed, voiceGuidance, language, getAudioManager, writeLastAlertKey]);
+
+  // Trigger selected MP3 automatically on armed PATCHY_FOG / PILEUP_RISK transitions
+  useEffect(() => {
+    if (!armed || !voiceGuidance) {
       return;
     }
 
     if (risk !== "PATCHY_FOG" && risk !== "PILEUP_RISK") {
-      if (scenario === "NORMAL") {
-        voiceReqTokenRef.current += 1;
-        engine.stop();
-        setIsSpeaking(false);
-      }
-      prevTriggerKeyRef.current = "";
+      writeLastAlertKey("");
       return;
     }
 
-    const triggerKey = `${scenario}|${risk}|${language}`;
-    if (prevTriggerKeyRef.current === triggerKey) {
+    const triggerKey = `${risk}|${activeGeohash}|${language}`;
+    if (readLastAlertKey() === triggerKey) {
       return;
     }
-    prevTriggerKeyRef.current = triggerKey;
+    writeLastAlertKey(triggerKey);
 
-    const timer = window.setTimeout(() => {
-      if (latestContextRef.current) {
-        void triggerPollyVoice(latestContextRef.current);
-      }
-    }, 110);
+    if (latestContextRef.current) {
+      playLocalMp3(latestContextRef.current);
+    }
+  }, [
+    armed,
+    voiceGuidance,
+    risk,
+    activeGeohash,
+    language,
+    readLastAlertKey,
+    writeLastAlertKey,
+    playLocalMp3,
+  ]);
 
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [armed, scenario, risk, language, getAudioEngine, triggerPollyVoice]);
-
-  // Cleanup audio on unmount
+  // Honor "Repeat important alerts" for ongoing PILEUP_RISK without overlapping
   useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      voiceReqTokenRef.current += 1;
-      audioEngineRef.current?.stop();
-    };
-  }, []);
+    if (!armed || !voiceGuidance || !repeatCritical || risk !== "PILEUP_RISK") {
+      return undefined;
+    }
+    const intervalId = window.setInterval(() => {
+      if (isSpeakingRef.current || !latestContextRef.current) return;
+      playLocalMp3(latestContextRef.current, {
+        allowDuplicate: true,
+      });
+    }, CRITICAL_REPEAT_MS);
+
+    return () => window.clearInterval(intervalId);
+  }, [armed, voiceGuidance, repeatCritical, risk, playLocalMp3]);
 
   const speakingActive = armed && isSpeaking;
 
-  // Waveform visualizer: animates ONLY while armed AND Polly audio is playing
+  // Waveform visualizer: animates ONLY while armed AND MP3 audio is actively playing
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -336,7 +283,7 @@ export default function DriverAudioHud({
       ctx.lineTo(width, height / 2);
       ctx.stroke();
 
-      const samples = getAudioEngine().sampleWaveformBars(WAVEFORM_BAR_COUNT, {
+      const samples = getAudioManager().sampleWaveformBars(WAVEFORM_BAR_COUNT, {
         armed,
         isSpeaking: speakingActive,
         tick,
@@ -358,7 +305,7 @@ export default function DriverAudioHud({
         ctx.fillStyle =
           armed && speakingActive
             ? activeWaveColor
-            : armed
+            : armed && voiceGuidance
               ? "rgba(16, 185, 129, 0.34)"
               : "rgba(113, 113, 122, 0.28)";
 
@@ -394,37 +341,50 @@ export default function DriverAudioHud({
         cancelAnimationFrame(frameId);
       }
     };
-  }, [armed, speakingActive, risk, riskInfo.color, getAudioEngine]);
+  }, [armed, voiceGuidance, speakingActive, risk, riskInfo.color, getAudioManager]);
 
   const handleArmClick = () => {
-    const engine = getAudioEngine();
+    const manager = getAudioManager();
     if (!armed) {
-      engine.ensureAudioContext();
+      manager.unlockAudio();
     } else {
-      voiceReqTokenRef.current += 1;
-      engine.stop();
-      setIsSpeaking(false);
-      setIsFetching(false);
+      manager.stopAll();
+      writeLastAlertKey("");
     }
     onToggleArm();
   };
 
+  const handleLanguageClick = (nextLang) => {
+    if (nextLang !== language) {
+      getAudioManager().stopAll();
+      writeLastAlertKey("");
+    }
+    onSelectLanguage(nextLang);
+  };
+
+  const handleMuteToggle = () => {
+    const manager = getAudioManager();
+    if (voiceGuidance) {
+      manager.stopAll();
+    } else {
+      manager.unlockAudio();
+    }
+    onToggleVoiceGuidance?.(!voiceGuidance);
+  };
+
   const cockpitState = !armed
     ? "IDLE"
-    : speakingActive
-      ? "SPEAKING"
-      : "ARMED";
+    : !voiceGuidance || volume <= 0.005
+      ? "MUTED"
+      : speakingActive
+        ? "SPEAKING"
+        : "ARMED";
 
-  const pollyBadgeLabel =
-    pollyStatus === "connected"
-      ? "POLLY · CONNECTED"
-      : pollyStatus === "mock"
-        ? "POLLY · MOCK AUDIO"
-        : pollyStatus === "error"
-          ? "POLLY · ERROR"
-          : pollyStatus === "fetching"
-            ? "POLLY · FETCHING"
-            : "POLLY · STANDBY";
+  // Never report Polly as connected unless live integration is actually verified
+  const statusPill = formatPollyStatusPill(
+    { mode: "local_mp3" },
+    backendStatus === "OFFLINE" ? "LIVE" : backendStatus
+  );
 
   return (
     <div className="panel hud">
@@ -452,21 +412,15 @@ export default function DriverAudioHud({
             {cockpitState === "SPEAKING"
               ? `SPEAKING · ${voiceProfile.languageCode.toUpperCase()}`
               : cockpitState === "ARMED"
-                ? isFetching
-                  ? "REQUESTING POLLY AUDIO..."
-                  : "ARMED · MONITORING"
-                : "IDLE · AUDIO DISARMED"}
+                ? "ARMED · MONITORING"
+                : cockpitState === "MUTED"
+                  ? volume <= 0.005
+                    ? "ARMED · VOLUME 0%"
+                    : "ARMED · MUTED"
+                  : "IDLE · AUDIO DISARMED"}
           </div>
-          <span className="hud-sector-badge">
-            {activeGeohash ? `#${activeGeohash}` : "NO CELL"}
-          </span>
+          <span className="hud-sector-badge">#{activeGeohash}</span>
         </div>
-
-        {voiceError && (
-          <div className="api-error-text" role="alert">
-            {voiceError}
-          </div>
-        )}
 
         {/* MINIMAL ADVISORY BANNER */}
         <div
@@ -484,13 +438,7 @@ export default function DriverAudioHud({
           </div>
 
           <strong>{warning.headline}</strong>
-          <p>
-            {liveVoiceMeta &&
-            liveVoiceMeta.language === language &&
-            liveVoiceMeta.risk === risk
-              ? liveVoiceMeta.text
-              : warning.instruction}
-          </p>
+          <p>{warning.instruction}</p>
         </div>
 
         {/* REFINED WAVEFORM */}
@@ -501,9 +449,7 @@ export default function DriverAudioHud({
               {cockpitState === "SPEAKING"
                 ? `ACTIVE · ${voiceProfile.languageCode}`
                 : cockpitState === "ARMED"
-                  ? isFetching
-                    ? "SYNTHESIZING"
-                    : "READY · SILENT"
+                  ? "READY · SILENT"
                   : "MUTED"}
             </span>
           </div>
@@ -515,7 +461,7 @@ export default function DriverAudioHud({
           />
         </div>
 
-        {/* COMPACT LANGUAGE + ARM + TEST VOICE CONTROLS */}
+        {/* COMPACT LANGUAGE + ARM + MUTE + TEST VOICE CONTROLS */}
         <div className="cockpit-controls">
           <div className="language-control">
             <span>LANGUAGE</span>
@@ -523,14 +469,14 @@ export default function DriverAudioHud({
               <button
                 type="button"
                 className={language === "EN" ? "selected" : ""}
-                onClick={() => onSelectLanguage("EN")}
+                onClick={() => handleLanguageClick("EN")}
               >
                 EN · ENGLISH
               </button>
               <button
                 type="button"
                 className={language === "HI" ? "selected" : ""}
-                onClick={() => onSelectLanguage("HI")}
+                onClick={() => handleLanguageClick("HI")}
               >
                 HI · हिंदी
               </button>
@@ -549,42 +495,78 @@ export default function DriverAudioHud({
             <button
               type="button"
               className="replay-button"
-              disabled={!armed || isFetching}
-              onClick={triggerVoiceAlert}
+              disabled={!armed || !voiceGuidance || volume <= 0.005}
+              onClick={triggerTestVoice}
               title={
-                armed
-                  ? "Synthesize & play live Amazon Polly voice alert"
-                  : "Arm Audio HUD first to play alert"
+                !armed
+                  ? "Arm Audio HUD first to play alert"
+                  : !voiceGuidance
+                    ? "Unmute Voice first to play alert"
+                    : volume <= 0.005
+                      ? "Increase Alert volume in Settings first"
+                      : "Test selected voice"
               }
             >
-              {isFetching ? "FETCHING..." : "▶ TEST VOICE"}
+              ▶ TEST VOICE
             </button>
+
+            {onToggleVoiceGuidance && (
+              <button
+                type="button"
+                className={`hud-mute-btn ${voiceGuidance ? "is-unmuted" : "is-muted"}`}
+                aria-pressed={!voiceGuidance}
+                onClick={handleMuteToggle}
+                title={
+                  voiceGuidance
+                    ? "Mute voice announcements"
+                    : "Unmute voice announcements"
+                }
+              >
+                {voiceGuidance ? "VOICE ON" : "MUTED"}
+              </button>
+            )}
           </div>
+
+          <p className="hud-audio-status hud-voice-indicator" role="status">
+            {voiceIndicatorText}
+          </p>
         </div>
 
         {/* COMPACT VOICE PROFILE / SSML INSPECTOR */}
         <div className="polly-card">
           <div className="polly-card-header">
             <div className="polly-inline-meta">
-              <span>{pollyBadgeLabel}</span>
+              <span>POLLY</span>
               <code>{pollyPayload.request.VoiceId}</code>
               <code>{pollyPayload.request.LanguageCode}</code>
               <code>{pollyPayload.request.Engine}</code>
+              <code>{POLLY_AWS_REGION}</code>
+              {statusPill && (
+                <span className={`polly-status-pill tone-${statusPill.tone}`}>
+                  {statusPill.label}
+                </span>
+              )}
             </div>
             <button
               type="button"
               className="polly-toggle"
+              aria-expanded={showPollyPayload}
               onClick={() => setShowPollyPayload((prev) => !prev)}
             >
               {showPollyPayload ? "HIDE SSML" : "SSML"}
             </button>
           </div>
 
-          {showPollyPayload && (
-            <pre className="polly-payload-preview">
-              {JSON.stringify(pollyPayload, null, 2)}
-            </pre>
-          )}
+          <div
+            className={`polly-payload-drawer ${showPollyPayload ? "is-open" : ""}`}
+            aria-hidden={!showPollyPayload}
+          >
+            <div className="polly-payload-drawer-inner">
+              <pre className="polly-payload-preview">
+                {JSON.stringify(pollyPayload, null, 2)}
+              </pre>
+            </div>
+          </div>
         </div>
       </div>
     </div>

@@ -91,9 +91,12 @@ describe("ZeroVis Driver Co-Pilot Onboarding & 3-Tab Navigation", () => {
     });
   });
 
-  it("switches to Demo & AWS tab and preserves simulator controls", () => {
+  it("switches to Demo & AWS tab, removes notification panels, and navigates to Settings tab", () => {
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /Demo & AWS/i }));
+    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(nav).getByRole("button", { name: /Settings/i })).toBeInTheDocument();
+
+    fireEvent.click(within(nav).getByRole("button", { name: /Demo & AWS/i }));
 
     expect(
       screen.getByRole("button", { name: /\[01\] SINGLE PARKED CAR/i })
@@ -104,5 +107,17 @@ describe("ZeroVis Driver Co-Pilot Onboarding & 3-Tab Navigation", () => {
     expect(
       screen.getByRole("button", { name: /\[03\] RESET CORRIDOR/i })
     ).toBeInTheDocument();
+
+    // Notification management & history removed from Demo & AWS
+    expect(screen.queryByText("Stay informed on the road")).not.toBeInTheDocument();
+    expect(screen.queryByText("Notification History")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Install ZeroVis" })).not.toBeInTheDocument();
+
+    // All notification controls & history live inside Settings
+    fireEvent.click(within(nav).getByRole("button", { name: /Settings/i }));
+    expect(screen.getByRole("heading", { name: "Notifications & Alerts" })).toBeInTheDocument();
+    expect(screen.getByText("6. Notification History")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Test Local Notification" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Install ZeroVis" })).toBeInTheDocument();
   });
 });
