@@ -698,7 +698,7 @@ export default function DriverCopilotView({
             ? "Severe Vehicle Fog · Brake to 25 km/h"
             : effectiveRisk === "PATCHY_FOG"
               ? "Entering Patchy Vehicle Fog · Slow to 45 km/h"
-              : `Continue on ${corridor.name} · Hold ≤ 60 km/h`;
+              : "Continue on route · Hold ≤ 60 km/h";
 
   const simSpeedKmph =
     simPausedStop
@@ -754,11 +754,16 @@ export default function DriverCopilotView({
         <div className="sheet-header">
           <div>
             <h1 className="sheet-title">{selectedDestination.name}</h1>
-            <p className="sheet-subtitle">
-              {corridor.name}
-              {routeData?.distanceKm ? ` · ${routeData.distanceKm} km` : ""}
-              {routeData?.durationMin ? ` · ${routeData.durationMin} min` : ""}
-            </p>
+            {(routeData?.distanceKm || routeData?.durationMin) && (
+              <p className="sheet-subtitle">
+                {[
+                  routeData?.distanceKm ? `${routeData.distanceKm} km` : null,
+                  routeData?.durationMin ? `${routeData.durationMin} min` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            )}
           </div>
           <div className="sheet-header-actions">
             {installPromptEvent && (
@@ -960,7 +965,7 @@ export default function DriverCopilotView({
                   <small>MIN</small>
                 </div>
                 <span className="speed-card-sub">
-                  {routeData?.distanceKm ? `${routeData.distanceKm} km` : corridor.name}
+                  {routeData?.distanceKm ? `${routeData.distanceKm} km` : "-- km"}
                 </span>
               </div>
             </div>

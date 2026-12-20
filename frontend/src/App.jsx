@@ -782,8 +782,6 @@ function App() {
       <header className="topbar command-bar">
         <div className="command-brand">
           <strong>ZEROVIS</strong>
-          <span className="command-divider" />
-          <span>YAMUNA EXPRESSWAY · KM 42–44</span>
         </div>
 
         <div className={`command-status status-${risk.toLowerCase()}`}>
@@ -1103,7 +1101,7 @@ function App() {
 
           <footer className="footer">
             <span>ZEROVIS · EXPRESSWAY VISIBILITY &amp; SAFETY SYSTEM</span>
-            <span>YAMUNA CORRIDOR / NORTHBOUND</span>
+            <span>CORRIDOR / LIVE MESH</span>
           </footer>
         </>
       )}
