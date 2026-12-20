@@ -1783,6 +1783,95 @@ pre,
 }
 
 /* ==========================================================================
+   LIVE API STATUS & DOCK CONTROLS
+   ========================================================================== */
+.live-indicator-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font: 600 9.5px/1 "JetBrains Mono", monospace;
+  letter-spacing: 0.1em;
+  color: #a1a1aa;
+  white-space: nowrap;
+}
+
+.live-indicator-badge.status-connected {
+  color: #10b981;
+}
+
+.live-indicator-badge.status-connected .sim-dot {
+  background: #10b981;
+}
+
+.live-indicator-badge.status-unconfigured .sim-dot,
+.live-indicator-badge.status-connecting .sim-dot {
+  background: #f59e0b;
+}
+
+.live-indicator-badge.status-error {
+  color: #ef4444;
+}
+
+.live-indicator-badge.status-error .sim-dot {
+  background: #ef4444;
+}
+
+.live-dock-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.live-dock-actions button:disabled,
+.reset-icon:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.live-empty-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.live-empty-overlay span {
+  padding: 6px 12px;
+  background: rgba(6, 7, 9, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #a1a1aa;
+  font: 600 9.5px/1 "JetBrains Mono", monospace;
+  letter-spacing: 0.12em;
+  border-radius: 2px;
+}
+
+.live-error-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  background: rgba(239, 68, 68, 0.08);
+  border-left: 2px solid #ef4444;
+  color: #fca5a5;
+  font: 500 9.5px/1.3 "JetBrains Mono", monospace;
+}
+
+.inspector-empty {
+  font: 500 9.5px/1.2 "JetBrains Mono", monospace;
+  color: #71717a;
+}
+
+.api-error-text {
+  margin: 0;
+  font: 500 9.5px/1.35 "JetBrains Mono", monospace;
+  color: #fca5a5;
+}
+
+/* ==========================================================================
    VIEWPORT RESPONSIVE BREAKPOINTS (1280x720+, 768px TABLET, 390px MOBILE)
    ========================================================================== */
 @media (min-width: 1100px) and (min-height: 560px) {
@@ -1943,7 +2032,8 @@ pre,
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .scenario-buttons-grid {
+  .scenario-buttons-grid,
+  .live-dock-actions {
     grid-template-columns: 1fr;
   }
 

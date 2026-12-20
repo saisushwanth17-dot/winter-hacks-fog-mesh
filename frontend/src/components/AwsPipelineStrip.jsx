@@ -81,10 +81,24 @@ export default function AwsPipelineStrip({
     {
       id: "polly",
       label: "Polly",
-      meta: awsTelemetry.voiceFallback ? "WEB" : awsTelemetry.voiceId || "Kajal",
-      active: Boolean(pulseTimestamps.polly),
-      pulsing: isFresh("polly"),
-      tone: awsTelemetry.voiceFallback ? "amber" : "emerald",
+      meta:
+        awsTelemetry.voiceStatus === "CONNECTED"
+          ? awsTelemetry.voiceId || "Kajal"
+          : awsTelemetry.voiceStatus === "MOCK"
+            ? "MOCK"
+            : awsTelemetry.voiceStatus === "ERROR"
+              ? "ERROR"
+              : "STANDBY",
+      active: awsTelemetry.voiceStatus === "CONNECTED",
+      pulsing: isFresh("polly") && awsTelemetry.voiceStatus === "CONNECTED",
+      tone:
+        awsTelemetry.voiceStatus === "CONNECTED"
+          ? "emerald"
+          : awsTelemetry.voiceStatus === "MOCK"
+            ? "amber"
+            : awsTelemetry.voiceStatus === "ERROR"
+              ? "crimson"
+              : "muted",
     },
   ];
 

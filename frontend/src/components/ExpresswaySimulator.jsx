@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { RISK_LEVELS } from "../data/demoScenarios";
+import { RISK_LEVELS } from "../data/corridorConfig";
 
 const LANE_RATIOS = {
   1: 0.26,
@@ -616,9 +616,11 @@ function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVeh
     ? sim.falsePositiveSuppressed
       ? "STOPPED · SUPPRESSED"
       : "STOPPED"
-    : isBraking
-      ? `${speed} km/h · BRK`
-      : `${speed} km/h`;
+    : vehicle.hasRawSpeed === false
+      ? "—"
+      : isBraking
+        ? `${speed} km/h · BRK`
+        : `${speed} km/h`;
   const tagText = `${vehicle.id}  ${subLabel}`;
 
   ctx.save();
@@ -654,7 +656,11 @@ function drawVehicleNode(ctx, point, sim, timeSec, selectedVehicleId, hoveredVeh
   };
 }
 
-export default function ExpresswaySimulator({ simulation, onSelectVehicle }) {
+export default function ExpresswaySimulator({
+  simulation,
+  onSelectVehicle,
+  liveHasData = true,
+}) {
   const {
     risk,
     vehicles,
@@ -824,6 +830,10 @@ export default function ExpresswaySimulator({ simulation, onSelectVehicle }) {
           const hasConsensusScore =
             typeof segment.consensusScore === "number" &&
             !Number.isNaN(segment.consensusScore);
+          const visibilityLabel =
+            typeof segment.visibilityMeters === "number"
+              ? `VIS ${segment.visibilityMeters}m`
+              : "VIS —";
 
           return (
             <div
@@ -857,7 +867,7 @@ export default function ExpresswaySimulator({ simulation, onSelectVehicle }) {
               </div>
 
               <div className="geohash-meta">
-                <span>VIS {segment.visibilityMeters}m</span>
+                <span>{visibilityLabel}</span>
                 <span>{segment.vehicleCount} VEH</span>
                 {hasConsensusScore && (
                   <span>CONS {Math.round(segment.consensusScore * 100)}%</span>
@@ -881,10 +891,21 @@ export default function ExpresswaySimulator({ simulation, onSelectVehicle }) {
           onMouseMove={handleCanvasMouseMove}
           onMouseLeave={handleCanvasMouseLeave}
         />
+
+        {/* EMPTY LIVE STATE NOTICE (NO FABRICATED VEHICLES) */}
+        {(!liveHasData || vehicles.length === 0) && (
+          <div className="live-empty-overlay">
+            <span>
+              {!liveHasData
+                ? "AWAITING LIVE CORRIDOR STATE"
+                : "NO ACTIVE VEHICLES REPORTED"}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* INLINE SELECTED NODE TELEMETRY BAR */}
-      {selectedVehicle && (
+      {selectedVehicle ? (
         <div className="selected-node-panel" aria-label="Selected Node panel">
           <div className="selected-node-header">
             <span className="eyebrow">NODE TELEMETRY</span>
@@ -920,10 +941,11 @@ export default function ExpresswaySimulator({ simulation, onSelectVehicle }) {
             <div className="telemetry-item">
               <span>CURRENT SPEED</span>
               <strong>
-                {Math.round(
-                  selectedVehicle.effectiveSpeedKmh ?? selectedVehicle.speedKmh
-                )}{" "}
-                km/h
+                {selectedVehicle.hasRawSpeed === false
+                  ? "—"
+                  : `${Math.round(
+                      selectedVehicle.effectiveSpeedKmh ?? selectedVehicle.speedKmh
+                    )} km/h`}
               </strong>
             </div>
             <div className="telemetry-item">
@@ -941,6 +963,15 @@ export default function ExpresswaySimulator({ simulation, onSelectVehicle }) {
                 {selectedVehicle.state}
               </strong>
             </div>
+          </div>
+        </div>
+      ) : (
+        <div className="selected-node-panel">
+          <div className="selected-node-header">
+            <span className="eyebrow">NODE TELEMETRY</span>
+            <span className="inspector-empty">
+              No live node selected — awaiting backend state.
+            </span>
           </div>
         </div>
       )}

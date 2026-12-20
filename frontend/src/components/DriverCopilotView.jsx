@@ -15,7 +15,7 @@ import {
 import {
   LocalDriverAudioPreview,
   POLLY_VOICE_PROFILES,
-  getLocalizedWarning,
+  isPlayablePollyAudio,
 } from "../services/voiceHudService";
 import CorridorMapView from "./CorridorMapView";
 
@@ -95,7 +95,10 @@ export default function DriverCopilotView({
   );
 
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [voiceError, setVoiceError] = useState(null);
   const audioRef = useRef(null);
+  const voiceReqTokenRef = useRef(0);
+  const isMountedRef = useRef(true);
   const lastRoutedOriginRef = useRef("");
   const visitedStopIndicesRef = useRef(new Set());
   const simRerouteDoneRef = useRef(false);
@@ -253,17 +256,13 @@ export default function DriverCopilotView({
   const hmvSafeSpeed = Math.min(recommendedSpeed || 60, guidelines.safeSpeedKmph);
 
   const triggerAlertVoice = useCallback(async () => {
+    const reqToken = ++voiceReqTokenRef.current;
     const engine = getEngine();
     const profile = POLLY_VOICE_PROFILES[language] || POLLY_VOICE_PROFILES.EN;
     const timeOfDay = getCurrentTimeOfDay(language);
     const locationName = selectedDestination?.name || corridor.name;
-    const warning = getLocalizedWarning({
-      risk: effectiveRisk,
-      language,
-      activeGeohash,
-      recommendedSpeed: hmvSafeSpeed,
-      visibilityMeters,
-    });
+
+    setVoiceError(null);
 
     try {
       const resp = await requestVoiceAlert({
@@ -276,55 +275,81 @@ export default function DriverCopilotView({
         locationName,
         timeOfDay,
       });
+
+      if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
+        return;
+      }
+
+      if (!isPlayablePollyAudio(resp)) {
+        engine.stop();
+        setIsSpeaking(false);
+        const msg =
+          "Amazon Polly returned placeholder/mock audio (no playable MP3). Configure AWS Polly credentials for spoken alerts.";
+        setVoiceError(msg);
+        onVoiceTelemetry?.({
+          voiceStatus: "MOCK",
+          voiceId: resp?.voiceId || null,
+          voiceLatencyMs: resp?.latencyMs ?? null,
+          voiceCached: Boolean(resp?.cached),
+          voiceError: msg,
+        });
+        return;
+      }
+
+      const playResult = await engine.playAudioBase64({
+        audioBase64: resp.audioBase64,
+        risk: effectiveRisk,
+        onStateChange: (speakingNow) => {
+          if (isMountedRef.current) {
+            setIsSpeaking(speakingNow);
+          }
+        },
+      });
+
+      if (
+        !isMountedRef.current ||
+        voiceReqTokenRef.current !== reqToken ||
+        playResult === "cancelled"
+      ) {
+        return;
+      }
+
+      setVoiceError(null);
       onVoiceTelemetry?.({
+        voiceStatus: "CONNECTED",
         voiceId: resp.voiceId || "Kajal",
         voiceLatencyMs: resp.latencyMs,
         voiceCached: Boolean(resp.cached),
-        voiceFallback: false,
+        voiceError: null,
       });
-      const isMockSilentMp3 =
-        !resp.audioBase64 || resp.audioBase64.length < 2500;
-      if (!isMockSilentMp3) {
-        const played = await engine.playPollyAudio({
-          audioBase64: resp.audioBase64,
-          risk: effectiveRisk,
-          onStateChange: setIsSpeaking,
-        });
-        if (played) return;
+    } catch (err) {
+      if (!isMountedRef.current || voiceReqTokenRef.current !== reqToken) {
+        return;
       }
-
-      // In local MOCK_POLLY mode (silent MP3 placeholder), speak the alert text aloud
-      engine.speakAlert({
-        text: resp.alertText || warning.spoken,
-        language,
-        risk: effectiveRisk,
-        onStateChange: setIsSpeaking,
+      engine.stop();
+      setIsSpeaking(false);
+      const msg =
+        err?.message ||
+        "Amazon Polly synthesis failed. Verify backend API connectivity and AWS credentials.";
+      setVoiceError(`Polly voice alert unavailable: ${msg}`);
+      onVoiceTelemetry?.({
+        voiceStatus: "ERROR",
+        voiceId: null,
+        voiceLatencyMs: null,
+        voiceCached: false,
+        voiceError: msg,
       });
-      return;
-    } catch {
-      // Fallback to browser Web Speech if offline
     }
-
-    onVoiceTelemetry?.({
-      voiceId: "WebSpeech",
-      voiceLatencyMs: null,
-      voiceCached: false,
-      voiceFallback: true,
-    });
-    engine.speakAlert({
-      text: warning.spoken,
-      language,
-      risk: effectiveRisk,
-      onStateChange: setIsSpeaking,
-    });
   }, [
     activeGeohash,
+    corridor.name,
     corridorId,
     effectiveRisk,
     getEngine,
     hmvSafeSpeed,
     language,
     onVoiceTelemetry,
+    selectedDestination?.name,
     visibilityMeters,
   ]);
 
@@ -350,10 +375,21 @@ export default function DriverCopilotView({
   }, [triggerAlertVoice]);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      voiceReqTokenRef.current += 1;
+      audioRef.current?.stop();
+    };
+  }, []);
+
+  useEffect(() => {
     if (!armed) {
+      voiceReqTokenRef.current += 1;
       spokenKeysRef.current.clear();
       getEngine().stop();
       setIsSpeaking(false);
+      setVoiceError(null);
       return;
     }
     const key = `${effectiveRisk}:${language}`;
@@ -1065,6 +1101,12 @@ export default function DriverCopilotView({
                 )}
               </div>
             </div>
+
+            {voiceError && (
+              <div className="api-error-text" role="alert">
+                {voiceError}
+              </div>
+            )}
 
             {/* Primary Hands-Free Voice Co-Pilot Controls */}
             <div className="copilot-cta-row">

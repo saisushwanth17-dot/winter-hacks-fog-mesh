@@ -8,20 +8,15 @@ import ExpresswaySimulator from "./components/ExpresswaySimulator";
 import NotificationHistory from "./components/NotificationHistory";
 import NotificationSettings from "./components/NotificationSettings";
 import RoutePlannerView from "./components/RoutePlannerView";
-import { useDriverGps } from "./hooks/useDriverGps";
-import {
-  clearNotificationHistory,
-  isStandalonePwa,
-  readNotificationHistory,
-} from "./services/pushNotificationService";
-import { registerZeroVisServiceWorker } from "./services/serviceWorkerRegistration";
+import { RISK_LEVELS } from "./data/corridorConfig";
+import { CORRIDOR_CATALOG } from "./data/corridorRoutes";
 import {
   CORRIDOR_TELEMETRY_ORIGIN,
   DEFAULT_CORRIDOR_ID,
-  RISK_LEVELS,
   createSimulationState,
   stepSimulationState,
 } from "./data/demoScenarios";
+import { useDriverGps } from "./hooks/useDriverGps";
 import {
   API_BASE_URL,
   getCorridorState,
@@ -29,12 +24,17 @@ import {
   resetCorridor,
   sendTelemetry,
 } from "./services/apiClient";
-import { CORRIDOR_CATALOG } from "./data/corridorRoutes";
+import {
+  clearNotificationHistory,
+  isStandalonePwa,
+  readNotificationHistory,
+} from "./services/pushNotificationService";
 import {
   fetchHighwayRoute,
   fetchNearbyHighwayDestinations,
   fetchNearbySafeStops,
 } from "./services/routingAndMapService";
+import { registerZeroVisServiceWorker } from "./services/serviceWorkerRegistration";
 
 function formatShortArn(arn) {
   if (!arn) return "STANDBY";
@@ -119,10 +119,12 @@ function App() {
   const [armed, setArmed] = useState(false);
   const [language, setLanguage] = useState("EN");
   const [backendStatus, setBackendStatus] = useState("CONNECTING");
+  const [apiError, setApiError] = useState(null);
   const [awsTelemetry, setAwsTelemetry] = useState({
-    voiceId: "Kajal",
+    voiceId: null,
+    voiceStatus: "STANDBY", // STANDBY | CONNECTED | MOCK | ERROR
     voiceCached: false,
-    voiceFallback: false,
+    voiceError: null,
     latencyMs: null,
     geohash: "ttnf8v",
     stepFunctionExecutionArn: null,
@@ -189,6 +191,7 @@ function App() {
       .then((data) => {
         if (cancelled) return;
         setBackendStatus("LIVE");
+        setApiError(null);
         const seg = data?.segments?.[0];
         if (seg?.geohash) {
           setAwsTelemetry((prev) => ({
@@ -201,9 +204,10 @@ function App() {
         }
         triggerPulses(["apigw", "lambda", "ddb"]);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
           setBackendStatus("OFFLINE");
+          setApiError(err?.message || null);
         }
       });
     return () => {
@@ -233,14 +237,20 @@ function App() {
 
     window.addEventListener("beforeinstallprompt", handleBeforeInstall);
     window.addEventListener("appinstalled", handleAppInstalled);
-    if (navigator.serviceWorker && typeof navigator.serviceWorker.addEventListener === "function") {
+    if (
+      navigator.serviceWorker &&
+      typeof navigator.serviceWorker.addEventListener === "function"
+    ) {
       navigator.serviceWorker.addEventListener("message", handleSwMessage);
     }
 
     return () => {
       window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
       window.removeEventListener("appinstalled", handleAppInstalled);
-      if (navigator.serviceWorker && typeof navigator.serviceWorker.removeEventListener === "function") {
+      if (
+        navigator.serviceWorker &&
+        typeof navigator.serviceWorker.removeEventListener === "function"
+      ) {
         navigator.serviceWorker.removeEventListener("message", handleSwMessage);
       }
     };
@@ -249,6 +259,7 @@ function App() {
   // Spring/lerp transition for hero safe speed readout (90 -> 45 -> 25)
   useEffect(() => {
     const targetSpeed = simulation.recommendedSpeedKmh;
+    if (typeof targetSpeed !== "number") return undefined;
     if (Math.round(displaySpeedRef.current) === targetSpeed) return undefined;
 
     let frameId = null;
@@ -279,20 +290,28 @@ function App() {
     );
   }, []);
 
-  const handleVoiceTelemetry = useCallback((voiceMeta) => {
-    setAwsTelemetry((prev) => ({
-      ...prev,
-      voiceId: voiceMeta.voiceId || prev.voiceId,
-      voiceCached: Boolean(voiceMeta.voiceCached),
-      voiceFallback: Boolean(voiceMeta.voiceFallback),
-      latencyMs:
-        voiceMeta.voiceLatencyMs !== null &&
-        voiceMeta.voiceLatencyMs !== undefined
-          ? voiceMeta.voiceLatencyMs
-          : prev.latencyMs,
-    }));
-    triggerPulses(["apigw", "lambda", "polly"]);
-  }, [triggerPulses]);
+  const handleVoiceTelemetry = useCallback(
+    (voiceMeta) => {
+      const nextStatus = voiceMeta?.voiceStatus || "ERROR";
+      const isConnected = nextStatus === "CONNECTED";
+      setAwsTelemetry((prev) => ({
+        ...prev,
+        voiceId: isConnected ? voiceMeta.voiceId || prev.voiceId : null,
+        voiceStatus: nextStatus,
+        voiceCached: isConnected ? Boolean(voiceMeta.voiceCached) : false,
+        voiceError: voiceMeta?.voiceError || null,
+        latencyMs:
+          voiceMeta?.voiceLatencyMs !== null &&
+          voiceMeta?.voiceLatencyMs !== undefined
+            ? voiceMeta.voiceLatencyMs
+            : prev.latencyMs,
+      }));
+      if (isConnected) {
+        triggerPulses(["apigw", "lambda", "polly"]);
+      }
+    },
+    [triggerPulses]
+  );
 
   const applyScenario = async (key) => {
     const runId = ++scenarioRunRef.current;
@@ -348,11 +367,10 @@ function App() {
         const stateData = await getCorridorState(DEFAULT_CORRIDOR_ID);
         if (scenarioRunRef.current !== runId) return;
         setBackendStatus("LIVE");
+        setApiError(null);
         const cleanGeohash = stateData?.segments?.[0]?.geohash || "ttnf8v";
         setAwsTelemetry((prev) => ({
-          voiceId: "Kajal",
-          voiceCached: false,
-          voiceFallback: false,
+          ...prev,
           latencyMs: prev.latencyMs ?? 8,
           geohash: cleanGeohash,
           stepFunctionExecutionArn: null,
@@ -384,6 +402,7 @@ function App() {
         });
         if (scenarioRunRef.current !== runId) return;
         setBackendStatus("LIVE");
+        setApiError(null);
         const gh = parkedRes.geohash || "ttnf8v";
         const segState = parkedRes.segmentState || "CLEAR";
         const score = parkedRes.consensusScore ?? 0;
@@ -438,6 +457,7 @@ function App() {
           if (scenarioRunRef.current !== runId) return;
 
           setBackendStatus("LIVE");
+          setApiError(null);
           const segState = res.segmentState || "CLEAR";
           const gh = res.geohash || "ttnf8v";
           const score = res.consensusScore ?? 0;
@@ -531,9 +551,10 @@ function App() {
           }));
         }
       }
-    } catch {
+    } catch (err) {
       if (scenarioRunRef.current === runId) {
         setBackendStatus("OFFLINE");
+        setApiError(err?.message || "Backend API unavailable.");
         setSimulation(nextLocalState);
         if (key === "BLACK FOG CONVOY") {
           pushConsensusPoint(0.91, "PILEUP_RISK");
@@ -542,8 +563,9 @@ function App() {
     }
   };
 
-  const handleSelectVehicle = (vehicleId) =>
+  const handleSelectVehicle = (vehicleId) => {
     setSimulation((prev) => ({ ...prev, selectedVehicleId: vehicleId }));
+  };
 
   const handleToggleArm = () => {
     const nextArmed = !armed;
@@ -571,40 +593,38 @@ function App() {
       .catch(() => {});
   };
 
-  const handleGpsTelemetryAccepted = useCallback(
-    (resp) => {
-      if (!resp) return;
-      setBackendStatus("LIVE");
-      const nextRisk = resp.segmentState || "CLEAR";
-      setAwsTelemetry((prev) => ({
-        ...prev,
-        latencyMs: resp.processingLatencyMs ?? prev.latencyMs,
-        geohash: resp.geohash || prev.geohash,
-        stepFunctionExecutionArn:
-          resp.stepFunctionExecutionArn || prev.stepFunctionExecutionArn,
-        consensusScore:
-          typeof resp.consensusScore === "number"
-            ? resp.consensusScore
-            : prev.consensusScore,
-      }));
-      setSimulation((prev) => ({
-        ...prev,
-        risk: nextRisk,
-        recommendedSpeedKmh: resp.recommendedSpeedKmph ?? prev.recommendedSpeedKmh,
-        visibilityMeters:
-          nextRisk === "PILEUP_RISK" ? 20 : nextRisk === "PATCHY_FOG" ? 65 : 500,
-        activeGeohash: resp.geohash || prev.activeGeohash,
-        falsePositiveSuppressed: Boolean(resp.falsePositiveSuppressed),
-        geohashSegments: syncSegmentsWithBackend(
-          prev.geohashSegments,
-          resp.geohash,
-          nextRisk,
-          resp.consensusScore
-        ),
-      }));
-    },
-    []
-  );
+  const handleGpsTelemetryAccepted = useCallback((resp) => {
+    if (!resp) return;
+    setBackendStatus("LIVE");
+    setApiError(null);
+    const nextRisk = resp.segmentState || "CLEAR";
+    setAwsTelemetry((prev) => ({
+      ...prev,
+      latencyMs: resp.processingLatencyMs ?? prev.latencyMs,
+      geohash: resp.geohash || prev.geohash,
+      stepFunctionExecutionArn:
+        resp.stepFunctionExecutionArn || prev.stepFunctionExecutionArn,
+      consensusScore:
+        typeof resp.consensusScore === "number"
+          ? resp.consensusScore
+          : prev.consensusScore,
+    }));
+    setSimulation((prev) => ({
+      ...prev,
+      risk: nextRisk,
+      recommendedSpeedKmh: resp.recommendedSpeedKmph ?? prev.recommendedSpeedKmh,
+      visibilityMeters:
+        nextRisk === "PILEUP_RISK" ? 20 : nextRisk === "PATCHY_FOG" ? 65 : 500,
+      activeGeohash: resp.geohash || prev.activeGeohash,
+      falsePositiveSuppressed: Boolean(resp.falsePositiveSuppressed),
+      geohashSegments: syncSegmentsWithBackend(
+        prev.geohashSegments,
+        resp.geohash,
+        nextRisk,
+        resp.consensusScore
+      ),
+    }));
+  }, []);
 
   const gpsState = useDriverGps({
     corridorId: selectedCorridorId,
@@ -660,8 +680,6 @@ function App() {
       });
       setRouteData(route);
 
-      // Sample Open-Meteo + NOAA METAR along 3 zones of the route:
-      // Zone 0: 20%-48% (sample 0.35), Zone 1: 48%-78% (sample 0.65), Zone 2: 78%-100% (sample 0.96)
       const coords = route?.coordinates || [];
       const zoneDefs = [
         { sampleFrac: 0.35, startFrac: 0.2, endFrac: 0.48 },
@@ -673,15 +691,28 @@ function App() {
           ? zoneDefs.map((z) => {
               const pt =
                 coords[
-                  Math.min(coords.length - 1, Math.floor(z.sampleFrac * (coords.length - 1)))
+                  Math.min(
+                    coords.length - 1,
+                    Math.floor(z.sampleFrac * (coords.length - 1))
+                  )
                 ];
               return { ...z, lat: pt[1], lon: pt[0] };
             })
-          : [{ sampleFrac: 1, startFrac: 0.75, endFrac: 1.0, lat: dest.lat, lon: dest.lon }];
+          : [
+              {
+                sampleFrac: 1,
+                startFrac: 0.75,
+                endFrac: 1.0,
+                lat: dest.lat,
+                lon: dest.lon,
+              },
+            ];
 
       const [weatherResults, stops] = await Promise.all([
         Promise.all(
-          samplePts.map((pt) => getSatelliteWeather(pt.lat, pt.lon).catch(() => null))
+          samplePts.map((pt) =>
+            getSatelliteWeather(pt.lat, pt.lon).catch(() => null)
+          )
         ),
         fetchNearbySafeStops(origin.lat, origin.lon, coords),
       ]);
@@ -692,8 +723,13 @@ function App() {
           if (!w) return null;
           const isDense = w.satelliteFogRisk === "DENSE_FOG_ADVISORY";
           const isPatchy =
-            w.satelliteFogRisk === "PATCHY_FOG" || (w.metar?.metarScore || 0) >= 0.35;
-          const zoneRisk = isDense ? "PILEUP_RISK" : isPatchy ? "PATCHY_FOG" : "CLEAR";
+            w.satelliteFogRisk === "PATCHY_FOG" ||
+            (w.metar?.metarScore || 0) >= 0.35;
+          const zoneRisk = isDense
+            ? "PILEUP_RISK"
+            : isPatchy
+              ? "PATCHY_FOG"
+              : "CLEAR";
           return {
             startFrac: pt.startFrac,
             endFrac: pt.endFrac,
@@ -725,13 +761,15 @@ function App() {
       getCorridorState(selectedCorridorId)
         .then((data) => {
           setBackendStatus("LIVE");
+          setApiError(null);
           const overall = data?.overallStatus || "CLEAR";
           const seg = data?.segments?.[0];
           if (!seg) return;
           setSimulation((prev) => ({
             ...prev,
             risk: overall,
-            recommendedSpeedKmh: seg.recommendedSpeedKmph ?? prev.recommendedSpeedKmh,
+            recommendedSpeedKmh:
+              seg.recommendedSpeedKmph ?? prev.recommendedSpeedKmh,
             visibilityMeters:
               overall === "PILEUP_RISK" ? 20 : overall === "PATCHY_FOG" ? 65 : 500,
             activeGeohash: seg.geohash || prev.activeGeohash,
@@ -777,6 +815,15 @@ function App() {
         ? "LIVE AWS API"
         : "LOCAL API";
 
+  const voiceStripValue =
+    awsTelemetry.voiceStatus === "CONNECTED"
+      ? `${awsTelemetry.voiceId || "Kajal"}${awsTelemetry.voiceCached ? " · CACHE" : " · CONNECTED"}`
+      : awsTelemetry.voiceStatus === "MOCK"
+        ? "MOCK (NO AUDIO)"
+        : awsTelemetry.voiceStatus === "ERROR"
+          ? "ERROR"
+          : "STANDBY";
+
   return (
     <main className={`dashboard zerovis-dashboard state-${risk.toLowerCase()}`}>
       <header className="topbar command-bar">
@@ -804,7 +851,7 @@ function App() {
             className="reset-icon"
             onClick={() => void applyScenario("NORMAL")}
             aria-label="Reset corridor"
-            title="Reset corridor"
+            title="POST /corridor/{corridorId}/reset"
           >
             ↻
           </button>
@@ -863,241 +910,264 @@ function App() {
       {activeTab === "demo" && (
         <>
           <section className="mission-grid">
-        <section className="mission-left">
-          <div className="section-heading">
-            <div>
-              <span className="section-kicker">CORRIDOR / DIGITAL TWIN</span>
-              <h2>Expressway Digital Twin</h2>
-            </div>
+            <section className="mission-left">
+              <div className="section-heading">
+                <div>
+                  <span className="section-kicker">CORRIDOR / DIGITAL TWIN</span>
+                  <h2>Expressway Digital Twin</h2>
+                </div>
 
-            <div className="corridor-inline-metrics">
-              <div>
-                <span>VISIBILITY</span>
-                <strong>
-                  {visibilityMeters}
-                  <small>m</small>
-                </strong>
-              </div>
-              <div>
-                <span>VEHICLES</span>
-                <strong>{vehicles.length.toString().padStart(2, "0")}</strong>
-              </div>
-              <div>
-                <span>ACTIVE CELL</span>
-                <strong className="mono">#{activeGeohash}</strong>
-              </div>
-            </div>
-          </div>
-
-          {simulation.falsePositiveSuppressed && (
-            <div className="suppression-banner">
-              <i />
-              <span>
-                SINGLE NODE DETECTED · FALSE POSITIVE SUPPRESSED (1/3 VEHICLES) —
-                CORRIDOR CLEAR
-              </span>
-            </div>
-          )}
-
-          <ExpresswaySimulator
-            simulation={simulation}
-            onSelectVehicle={handleSelectVehicle}
-          />
-
-          <div className="tactical-dock">
-            <div className="event-timeline" aria-label="Simulator event timeline">
-              <span className="timeline-label">EVENT LOG</span>
-              <div className="timeline-items">
-                {eventTimeline.map((evt) => (
-                  <div
-                    key={evt.seq}
-                    className={`timeline-item evt-${evt.type}`}
-                  >
-                    <code>#{String(evt.seq).padStart(2, "0")}</code>
-                    <strong>{evt.title}</strong>
-                    <span>{evt.detail}</span>
+                <div className="corridor-inline-metrics">
+                  <div>
+                    <span>VISIBILITY</span>
+                    <strong>
+                      {typeof visibilityMeters === "number" ? (
+                        <>
+                          {visibilityMeters}
+                          <small>m</small>
+                        </>
+                      ) : (
+                        "—"
+                      )}
+                    </strong>
                   </div>
-                ))}
+                  <div>
+                    <span>VEHICLES</span>
+                    <strong>{vehicles.length.toString().padStart(2, "0")}</strong>
+                  </div>
+                  <div>
+                    <span>ACTIVE CELL</span>
+                    <strong className="mono">
+                      {activeGeohash ? `#${activeGeohash}` : "—"}
+                    </strong>
+                  </div>
+                </div>
               </div>
-            </div>
 
-            <div className="scenario-buttons-grid">
-              <button
-                type="button"
-                className={`scenario-button ${
-                  scenario === "SINGLE VEHICLE" ? "active-warning" : ""
-                }`}
-                onClick={() => void applyScenario("SINGLE VEHICLE")}
-              >
-                <span>[01] SINGLE PARKED CAR</span>
-                <small>FALSE-POSITIVE SUPPRESSION</small>
-              </button>
+              {simulation.falsePositiveSuppressed && (
+                <div className="suppression-banner">
+                  <i />
+                  <span>
+                    SINGLE NODE DETECTED · FALSE POSITIVE SUPPRESSED (1/3
+                    VEHICLES) — CORRIDOR CLEAR
+                  </span>
+                </div>
+              )}
 
-              <button
-                type="button"
-                className={`scenario-button danger-button ${
-                  scenario === "BLACK FOG CONVOY" ? "active-danger" : ""
-                }`}
-                onClick={() => void applyScenario("BLACK FOG CONVOY")}
-              >
-                <span>[02] BLACK-FOG CONVOY</span>
-                <small>PILEUP_RISK · 20 m · 25 km/h</small>
-              </button>
+              {backendStatus === "OFFLINE" && apiError && (
+                <div className="live-error-strip" role="alert">
+                  <span>API unreachable ({apiError}) — showing local state.</span>
+                </div>
+              )}
 
-              <button
-                type="button"
-                className={`scenario-button reset-button ${
-                  scenario === "NORMAL" ? "active-clear" : ""
-                }`}
-                onClick={() => void applyScenario("NORMAL")}
-              >
-                <span>[03] RESET CORRIDOR</span>
-                <small>CLEAR · 500 m · 90 km/h</small>
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <aside className="mission-right">
-          <div className="section-heading">
-            <div>
-              <span className="section-kicker">DRIVER / INSTRUMENT CLUSTER</span>
-              <h2>Driver Cockpit HUD</h2>
-            </div>
-            <span
-              className={`section-meta cockpit-badge-${armed ? "armed" : "idle"}`}
-            >
-              {armed ? "AUDIO ARMED" : "STANDBY"}
-            </span>
-          </div>
-
-          <div className="speed-hero">
-            <div className="speed-hero-top">
-              <span>RECOMMENDED SAFE SPEED</span>
-              <span className="speed-limit-ratio">
-                {decelDelta > 0
-                  ? `DECEL -${decelDelta} KM/H`
-                  : `${recommendedSpeedKmh} / 100 KM/H`}
-              </span>
-            </div>
-            <div className="speed-hero-value">
-              <strong
-                style={{ color: risk === "CLEAR" ? "#F8FAFC" : riskInfo.color }}
-              >
-                {displaySpeed}
-              </strong>
-              <small>KM/H</small>
-            </div>
-            <div className="speed-track" aria-hidden="true">
-              <i
-                style={{
-                  width: `${speedPct}%`,
-                  background: risk === "CLEAR" ? "#10B981" : riskInfo.color,
-                }}
+              <ExpresswaySimulator
+                simulation={simulation}
+                onSelectVehicle={handleSelectVehicle}
+                liveHasData={vehicles.length > 0 || backendStatus === "LIVE"}
               />
-            </div>
-            <div className="speed-ticks" aria-hidden="true">
-              <span>0</span>
-              <span>20</span>
-              <span>40</span>
-              <span>60</span>
-              <span>80</span>
-              <span>100</span>
-            </div>
-            <span className="speed-caption">
-              LINEAR DECELERATION &amp; CORRIDOR ADVISORY
-            </span>
-          </div>
 
-          <ConsensusSparkline
-            history={consensusHistory}
-            currentScore={awsTelemetry.consensusScore}
-            risk={risk}
-            suppressed={simulation.falsePositiveSuppressed}
-          />
+              <div className="tactical-dock">
+                <div
+                  className="event-timeline"
+                  aria-label="Corridor event timeline"
+                >
+                  <span className="timeline-label">EVENT LOG</span>
+                  <div className="timeline-items">
+                    {eventTimeline.map((evt) => (
+                      <div
+                        key={evt.seq}
+                        className={`timeline-item evt-${evt.type}`}
+                      >
+                        <code>#{String(evt.seq).padStart(2, "0")}</code>
+                        <strong>{evt.title}</strong>
+                        <span>{evt.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
 
-          <DriverAudioHud
-            armed={armed}
-            onToggleArm={handleToggleArm}
-            language={language}
-            onSelectLanguage={setLanguage}
-            risk={risk}
-            scenario={scenario}
-            recommendedSpeed={recommendedSpeedKmh}
-            visibilityMeters={visibilityMeters}
-            activeGeohash={activeGeohash}
-            corridorId={DEFAULT_CORRIDOR_ID}
-            onVoiceTelemetry={handleVoiceTelemetry}
-          />
+                <div className="scenario-buttons-grid">
+                  <button
+                    type="button"
+                    className={`scenario-button ${
+                      scenario === "SINGLE VEHICLE" ? "active-warning" : ""
+                    }`}
+                    onClick={() => void applyScenario("SINGLE VEHICLE")}
+                  >
+                    <span>[01] SINGLE PARKED CAR</span>
+                    <small>FALSE-POSITIVE SUPPRESSION</small>
+                  </button>
 
-          <AwsPipelineStrip
-            backendStatus={backendStatus}
-            awsTelemetry={awsTelemetry}
-            risk={risk}
-            pulseTimestamps={pulseTimestamps}
-          />
+                  <button
+                    type="button"
+                    className={`scenario-button danger-button ${
+                      scenario === "BLACK FOG CONVOY" ? "active-danger" : ""
+                    }`}
+                    onClick={() => void applyScenario("BLACK FOG CONVOY")}
+                  >
+                    <span>[02] BLACK-FOG CONVOY</span>
+                    <small>PILEUP_RISK · 20 m · 25 km/h</small>
+                  </button>
 
-          <div className="aws-strip aws-telemetry-grid">
-            <span>
-              VOICE
-              <b>
-                {awsTelemetry.voiceFallback
-                  ? "FALLBACK"
-                  : `${awsTelemetry.voiceId}${awsTelemetry.voiceCached ? " · CACHE" : " · NEURAL"}`}
-              </b>
-            </span>
-            <span>
-              LATENCY
-              <b>
-                {awsTelemetry.latencyMs !== null
-                  ? `${awsTelemetry.latencyMs} MS`
-                  : "-- MS"}
-              </b>
-            </span>
-            <span
-              className="aws-ddb-row"
-              title={`CORRIDOR#${DEFAULT_CORRIDOR_ID}#GH#${awsTelemetry.geohash}`}
-            >
-              DDB KEY
-              <b>
-                CORRIDOR#{DEFAULT_CORRIDOR_ID}#GH#{awsTelemetry.geohash}
-              </b>
-            </span>
-            <button
-              type="button"
-              className="arn-chip"
-              onClick={handleCopyArn}
-              title={
-                awsTelemetry.stepFunctionExecutionArn ||
-                "No Step Functions execution triggered yet"
-              }
-            >
-              SFN{" "}
-              <b>
-                {copiedArn
-                  ? "COPIED"
-                  : formatShortArn(awsTelemetry.stepFunctionExecutionArn)}
-              </b>
-            </button>
-          </div>
-        </aside>
-      </section>
+                  <button
+                    type="button"
+                    className={`scenario-button reset-button ${
+                      scenario === "NORMAL" ? "active-clear" : ""
+                    }`}
+                    onClick={() => void applyScenario("NORMAL")}
+                  >
+                    <span>[03] RESET CORRIDOR</span>
+                    <small>CLEAR · 500 m · 90 km/h</small>
+                  </button>
+                </div>
+              </div>
+            </section>
 
-      <section className="proactive-grid" aria-label="Proactive hazard notifications">
-        <NotificationSettings
-          onHistoryUpdated={setNotificationHistory}
-          installPromptEvent={installPromptEvent}
-          isStandalone={standaloneMode}
-          onClearInstallPrompt={() => setInstallPromptEvent(null)}
-          initialCorridorId={DEFAULT_CORRIDOR_ID}
-        />
-        <NotificationHistory
-          records={notificationHistory}
-          onClearHistory={() => {
-            void clearNotificationHistory().then(() => setNotificationHistory([]));
-          }}
-        />
-      </section>
+            <aside className="mission-right">
+              <div className="section-heading">
+                <div>
+                  <span className="section-kicker">
+                    DRIVER / INSTRUMENT CLUSTER
+                  </span>
+                  <h2>Driver Cockpit HUD</h2>
+                </div>
+                <span
+                  className={`section-meta cockpit-badge-${armed ? "armed" : "idle"}`}
+                >
+                  {armed ? "AUDIO ARMED" : "STANDBY"}
+                </span>
+              </div>
+
+              <div className="speed-hero">
+                <div className="speed-hero-top">
+                  <span>RECOMMENDED SAFE SPEED</span>
+                  <span className="speed-limit-ratio">
+                    {decelDelta > 0
+                      ? `DECEL -${decelDelta} KM/H`
+                      : `${displaySpeed} / 100 KM/H`}
+                  </span>
+                </div>
+                <div className="speed-hero-value">
+                  <strong
+                    style={{
+                      color: risk === "CLEAR" ? "#F8FAFC" : riskInfo.color,
+                    }}
+                  >
+                    {displaySpeed}
+                  </strong>
+                  <small>KM/H</small>
+                </div>
+                <div className="speed-track" aria-hidden="true">
+                  <i
+                    style={{
+                      width: `${speedPct}%`,
+                      background: risk === "CLEAR" ? "#10B981" : riskInfo.color,
+                    }}
+                  />
+                </div>
+                <div className="speed-ticks" aria-hidden="true">
+                  <span>0</span>
+                  <span>20</span>
+                  <span>40</span>
+                  <span>60</span>
+                  <span>80</span>
+                  <span>100</span>
+                </div>
+                <span className="speed-caption">
+                  LINEAR DECELERATION &amp; CORRIDOR ADVISORY
+                </span>
+              </div>
+
+              <ConsensusSparkline
+                history={consensusHistory}
+                currentScore={awsTelemetry.consensusScore}
+                risk={risk}
+                suppressed={simulation.falsePositiveSuppressed}
+              />
+
+              <DriverAudioHud
+                armed={armed}
+                onToggleArm={handleToggleArm}
+                language={language}
+                onSelectLanguage={setLanguage}
+                risk={risk}
+                scenario={scenario}
+                recommendedSpeed={recommendedSpeedKmh}
+                visibilityMeters={visibilityMeters}
+                activeGeohash={activeGeohash}
+                corridorId={DEFAULT_CORRIDOR_ID}
+                onVoiceTelemetry={handleVoiceTelemetry}
+              />
+
+              <AwsPipelineStrip
+                backendStatus={backendStatus}
+                awsTelemetry={awsTelemetry}
+                risk={risk}
+                pulseTimestamps={pulseTimestamps}
+              />
+
+              <div className="aws-strip aws-telemetry-grid">
+                <span>
+                  VOICE
+                  <b>{voiceStripValue}</b>
+                </span>
+                <span>
+                  LATENCY
+                  <b>
+                    {awsTelemetry.latencyMs !== null
+                      ? `${awsTelemetry.latencyMs} MS`
+                      : "-- MS"}
+                  </b>
+                </span>
+                <span
+                  className="aws-ddb-row"
+                  title={`CORRIDOR#${DEFAULT_CORRIDOR_ID}#GH#${awsTelemetry.geohash}`}
+                >
+                  DDB KEY
+                  <b>
+                    CORRIDOR#{DEFAULT_CORRIDOR_ID}#GH#{awsTelemetry.geohash}
+                  </b>
+                </span>
+                <button
+                  type="button"
+                  className="arn-chip"
+                  onClick={handleCopyArn}
+                  title={
+                    awsTelemetry.stepFunctionExecutionArn ||
+                    "No Step Functions execution triggered yet"
+                  }
+                >
+                  SFN{" "}
+                  <b>
+                    {copiedArn
+                      ? "COPIED"
+                      : formatShortArn(awsTelemetry.stepFunctionExecutionArn)}
+                  </b>
+                </button>
+              </div>
+            </aside>
+          </section>
+
+          <section
+            className="proactive-grid"
+            aria-label="Proactive hazard notifications"
+          >
+            <NotificationSettings
+              onHistoryUpdated={setNotificationHistory}
+              installPromptEvent={installPromptEvent}
+              isStandalone={standaloneMode}
+              onClearInstallPrompt={() => setInstallPromptEvent(null)}
+              initialCorridorId={DEFAULT_CORRIDOR_ID}
+            />
+            <NotificationHistory
+              records={notificationHistory}
+              onClearHistory={() => {
+                void clearNotificationHistory().then(() =>
+                  setNotificationHistory([])
+                );
+              }}
+            />
+          </section>
 
           <footer className="footer">
             <span>ZEROVIS · EXPRESSWAY VISIBILITY &amp; SAFETY SYSTEM</span>
