@@ -10,7 +10,6 @@ import time
 import uuid
 from typing import Any, Literal, Optional
 
-import boto3
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
@@ -18,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 from backend.consensus.decay import evaluate_segment_consensus
 from backend.consensus.geohash import decode_center, encode, estimate_km_marker
 from backend.consensus.handler import _get_allowed_reset_corridors
+from backend.consensus.satellite import fetch_satellite_fog_weather
 from backend.shared.constants import (
     CORRIDOR_NAMES,
     MAX_SPEED_KMPH,
@@ -47,6 +47,8 @@ def _ensure_local_polly_mode() -> None:
     if "MOCK_POLLY" in os.environ:
         return
     try:
+        import boto3
+
         creds = boto3.Session().get_credentials()
         if creds is None:
             os.environ["MOCK_POLLY"] = "true"
@@ -84,6 +86,8 @@ class VoiceAlertBody(BaseModel):
     language: Literal["hi-IN", "en-IN"] = "hi-IN"
     distanceMeters: float = Field(default=400, ge=0)
     recommendedSpeedKmph: float = Field(default=25, gt=0, le=250)
+    locationName: Optional[str] = None
+    timeOfDay: Optional[str] = None
 
 
 class InMemoryStore:
@@ -549,7 +553,7 @@ def reset_corridor(corridorId: str, request: Request) -> dict[str, Any]:
 def post_voice_alert(payload: VoiceAlertBody) -> dict[str, Any]:
     _ensure_local_polly_mode()
     try:
-        return synthesize_voice_alert(
+        result = synthesize_voice_alert(
             corridor_id=payload.corridorId,
             geohash=payload.geohash,
             state=payload.state,
@@ -557,8 +561,27 @@ def post_voice_alert(payload: VoiceAlertBody) -> dict[str, Any]:
             distance_meters=payload.distanceMeters,
             recommended_speed_kmph=payload.recommendedSpeedKmph,
         )
+        if payload.locationName or payload.timeOfDay:
+            loc = (payload.locationName or payload.corridorId).split("(")[0].strip()
+            tod = (payload.timeOfDay or "").strip()
+            if payload.language == "hi-IN":
+                prefix = f"{tod + ' की सूचना, ' if tod else ''}{loc} के पास। "
+            else:
+                prefix = f"{tod.capitalize() + ' alert ' if tod else 'Alert '}near {loc}. "
+            result["alertText"] = f"{prefix}{result['alertText']}"
+        return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/corridor/weather")
+def get_corridor_weather(
+    lat: float = 28.2145,
+    lon: float = 77.5621,
+) -> dict[str, Any]:
+    if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
+        raise HTTPException(status_code=400, detail="Invalid lat/lon coordinates.")
+    return fetch_satellite_fog_weather(lat, lon)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,44 @@ export function getCorridorState(corridorId = "yamuna-expressway") {
   });
 }
 
+export async function getSatelliteWeather(lat = 28.2145, lon = 77.5621) {
+  try {
+    return await requestJson(
+      `/corridor/weather?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`,
+      { method: "GET" },
+      4500
+    );
+  } catch {
+    // Direct Open-Meteo fallback if backend proxy is unavailable
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,dew_point_2m,visibility,cloud_cover_low&timezone=auto`;
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error("Weather unavailable");
+    const data = await resp.json();
+    const cur = data?.current || {};
+    const vis = Number(cur.visibility ?? 10000);
+    const spread = Number(cur.temperature_2m ?? 15) - Number(cur.dew_point_2m ?? 10);
+    const risk =
+      vis <= 250 || spread <= 1.2
+        ? "DENSE_FOG_ADVISORY"
+        : vis <= 1000 || spread <= 2.5
+          ? "PATCHY_FOG"
+          : "CLEAR";
+    return {
+      source: "open-meteo-direct",
+      available: true,
+      visibilityMeters: Math.round(vis),
+      temperatureC: cur.temperature_2m,
+      dewPointSpreadC: Math.round(spread * 10) / 10,
+      humidityPct: cur.relative_humidity_2m,
+      satelliteFogRisk: risk,
+      advisory:
+        risk === "CLEAR"
+          ? "Satellite visibility nominal."
+          : "Satellite fog advisory: low visibility conditions forecast.",
+    };
+  }
+}
+
 export function resetCorridor(corridorId = "yamuna-expressway", resetToken = "") {
   const headers = resetToken ? { "X-Reset-Token": resetToken } : {};
   return requestJson(
@@ -78,6 +116,8 @@ export function requestVoiceAlert({
   language = "hi-IN",
   distanceMeters = 400,
   recommendedSpeedKmph = 25,
+  locationName,
+  timeOfDay,
 }) {
   return requestJson(
     "/voice/alert",
@@ -90,6 +130,8 @@ export function requestVoiceAlert({
         language,
         distanceMeters,
         recommendedSpeedKmph,
+        ...(locationName ? { locationName } : {}),
+        ...(timeOfDay ? { timeOfDay } : {}),
       }),
     },
     8000
